@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Bash(python *)", "Bash(python3 *)",
+      "Bash(uv *)", "Bash(pip *)",
+      "Bash(git *)", "Bash(gh *)",
+      "Bash(curl *)", "Bash(wget *)",
+      "Bash(nvidia-smi *)",
+      "WebFetch", "WebSearch"
+    ],
+    "deny": [
+      "Bash(sudo *)",
+      "Read(./.env)"
+    ]
+  }
+}
