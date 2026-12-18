@@ -40,7 +40,8 @@ notebooks/02_pretrain          pretraining на N бассейнах
 notebooks/03_finetune          fine-tuning на UBA-KZ
 notebooks/04_compare           сравнение по N (и seed)
 notebooks/reference/           эталонные Colab-ноутбуки (не менять)
-scripts/                       CLI: prepare.py, pretrain.py, finetune.py; pack_for_cluster.sh / sync_to_cluster.sh;
+scripts/                       CLI: prepare.py, pretrain.py, finetune.py; pack_for_cluster.sh, fetch_data_release.sh,
+                               sync_to_cluster.sh;
                                smoke_all.sh;
                                slurm_pretrain.sbatch (пример)
 monitoring/                    Prometheus + Pushgateway + Grafana (docker-compose) и дашборд
@@ -143,7 +144,18 @@ uv run python scripts/prepare.py          # или notebooks/01_prepare_data.ipy
 ### Перенос на кластер
 Нужны только подготовленный набор и CSV UBA (≈ 215 МБ); сырые CSV Caravan не нужны.
 
-**Через JupyterHub (без SSH)** — основной вариант:
+**Из GitHub-релиза** — основной вариант. Данные лежат в релизе
+[`data-v1`](https://github.com/Almas-Alz/lstm-transfer-cluster-test/releases/tag/data-v1) (`cluster_data.tar`,
+212 МБ). Репозиторий приватный, поэтому нужен токен: github.com → Settings → Developer settings → Fine-grained tokens,
+только этот репозиторий, Contents: Read-only. В терминале JupyterHub:
+```bash
+export GITHUB_TOKEN=<токен>
+bash scripts/fetch_data_release.sh            # скачивает, проверяет SHA256, распаковывает в ~/data (или DATA_ROOT)
+```
+Если данные изменятся: `bash scripts/pack_for_cluster.sh` и новый релиз (`data-v2`),
+на кластере — `bash scripts/fetch_data_release.sh data-v2`.
+
+**Загрузка вручную через JupyterHub**:
 ```bash
 bash scripts/pack_for_cluster.sh          # локально: ./cluster_data.tar (+ контрольные суммы)
 ```
@@ -244,8 +256,8 @@ bash scripts/smoke_all.sh                          # вся цепочка + н�
    uv run python -m ipykernel install --user --name lstm-transfer --display-name "Python (lstm-transfer)"
    ```
    После этого в JupyterLab появится ядро **Python (lstm-transfer)**; в ноутбуках выбирайте его.
-2. **Данные**: `bash scripts/pack_for_cluster.sh` локально, загрузка `cluster_data.tar` через Upload в JupyterLab,
-   распаковка в `~/data` (см. [Перенос на кластер](#перенос-на-кластер)).
+2. **Данные**: `GITHUB_TOKEN=<токен> bash scripts/fetch_data_release.sh` — скачивает релиз `data-v1` в `~/data`
+   (см. [Перенос на кластер](#перенос-на-кластер)).
 3. **Настройки**: `cp config/settings.example.yaml config/settings.yaml`. Поменять:
    * `paths.data_root` — каталог данных на кластере;
    * `paths.runs_root` — лучше на постоянном диске, не в /tmp;
