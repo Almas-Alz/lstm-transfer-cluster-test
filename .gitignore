@@ -1,0 +1,20 @@
+# environments
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# data and run outputs (never in git)
+data/
+runs/
+*.parquet
+
+# local settings (template is config/settings.example.yaml)
+config/settings.yaml
+
+# misc
+.env
+*.egg-info/
+dist/
+build/

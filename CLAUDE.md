@@ -1,0 +1,51 @@
+# CLAUDE.md
+
+## Project
+Transfer-learning experiment for 7-day streamflow forecasting with an LSTM:
+pretraining on Caravan CAMELS basins (camels, camelsgb, camelsaus, camelsbr, camelscl), then
+fine-tuning on one basin, UBA-KZ (the user's own data). The research question: how pretrain-test and
+UBA-test quality depend on the number of pretraining basins N = 100 / 300 / 500 / 1000 (and more later).
+Full runs happen on the lab GPU cluster via JupyterHub; the local machine (WSL, RTX 4050 6 GB) is
+for development and smoke checks only.
+
+## Ground truth
+`notebooks/reference/LSTM_Transfer pretraining.ipynb` and `LSTM_Transfer finetuning.ipynb` (Colab).
+The following MUST stay identical to them (results are compared with past Colab runs):
+model `LSTMStreamflow` (incl. parameter names, strict=True loading), `smooth_joint_nse_star_loss`,
+`REGION_SPLITS`, `UBA_SPLIT`, `EXCLUDE_YEARS`, features, statics, scalers (fit on pretraining train
+rows; fine-tuning reuses the pretraining scalers), metrics, coverage-filter rules, sampling rule,
+hyperparameters and the artifact files/format. All reference values live in
+`src/lstm_transfer_cluster_test/constants.py`. Changing any of them needs an explicit OK from the user.
+
+## Data rules
+- Never substitute data. UBA fine-tuning uses only `$DATA_ROOT/input_data_uba/{dynamic_forcings,attributes}.csv`
+  (NOT Caravan `ubakz`). If something does not match the reference or the Colab logs: stop and report.
+- Raw Caravan CSVs are read only by `prepare` (once). Everything else reads the prepared Parquet + JSON.
+- Synthetic data only in `tests/fixtures` (tests), never in notebooks.
+- No `/content/drive`, no `google.colab`. Paths come from `config/settings.yaml` (template:
+  `config/settings.example.yaml`) with env overrides (`DATA_ROOT`, `RUNS_ROOT`, ...), never from ~/.bashrc.
+
+## Layout
+- `src/lstm_transfer_cluster_test/` — shared code (settings, constants, prepare, data, uba, dataset,
+  scaling, model, losses, metrics, training, runs, pipelines, compare, plotting, resources).
+- `src/lab_telemetry/` — lab-wide telemetry, stdlib only, must NOT import from this project.
+- `notebooks/01..04_*.ipynb` — main interface (config cell tagged `parameters`, `SMOKE_TEST=True` by default).
+- `scripts/` — thin CLI wrappers (`prepare.py`, `pretrain.py`, `finetune.py`), `sync_to_cluster.sh`, `smoke_all.sh`.
+- `monitoring/` — Grafana dashboard + docker-compose demo. `tests/` — pytest.
+
+## Commands
+```bash
+uv sync                                   # env (torch cu128)
+uv run python -m ipykernel install --user --name lstm-transfer --display-name "Python (lstm-transfer)"
+uv run pytest -q                          # tests (synthetic fixtures; `-m data` ones need real data)
+uv run python scripts/prepare.py          # one-off data preparation (Parquet + JSON)
+uv run python scripts/pretrain.py --smoke # smoke pretraining
+uv run python scripts/finetune.py --smoke # smoke fine-tuning from the latest smoke pretrain run
+bash scripts/smoke_all.sh                 # whole pipeline + all notebooks in smoke mode
+```
+
+## Working rules
+- Talk to the user in Russian.
+- After each change: run the smoke check (and pytest), then commit.
+- Keep notebooks thin: config, calls into the package, printed output, plots. Commit them without outputs.
+- Do not run full trainings locally.

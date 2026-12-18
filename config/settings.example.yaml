@@ -1,0 +1,41 @@
+# Project settings template.
+# Copy to config/settings.yaml (git-ignored) and edit:   cp config/settings.example.yaml config/settings.yaml
+#
+# Every value can be overridden by an environment variable (shown next to it). The file is read
+# by Python itself, so it works in a JupyterHub kernel without relying on ~/.bashrc.
+# Another settings file can be selected with LSTM_SETTINGS=/path/to/settings.yaml.
+# Relative paths are relative to the repository root. "{data_root}" is substituted.
+
+paths:
+  data_root: ~/data                                   # DATA_ROOT
+  runs_root: runs                                     # RUNS_ROOT  (pretrain/finetune run dirs)
+  caravan_dir: "{data_root}/Caravan-Jan25-csv"        # CARAVAN_DIR (raw CSVs, needed only by prepare)
+  prepared_root: "{data_root}/prepared"               # PREPARED_ROOT (Parquet + JSON from prepare)
+  uba_dir: "{data_root}/input_data_uba"               # UBA_DIR (dynamic_forcings.csv + attributes.csv)
+
+uba:
+  # Rename columns of the UBA CSVs to the names used in pretraining, e.g. {T_mean: temperature_2m_mean}.
+  # Empty = the CSVs already use the pretraining names (true for the current files).
+  column_map: {}
+  basin_id: ubakz_0                                   # label used for the single UBA basin (as in Colab)
+
+compute:
+  device: auto        # LSTM_DEVICE       auto | cuda | cuda:0 | cpu
+  num_workers: auto   # LSTM_NUM_WORKERS  auto | 0,1,2,...  (auto respects CPU limits and /dev/shm size)
+  amp: none           # LSTM_AMP          none | bf16  (none = same numerics as the Colab runs)
+
+telemetry:
+  # Any combination of: none, file, prometheus_pushgateway, mlflow
+  backends: [file]    # LAB_TELEMETRY_BACKENDS="file,prometheus_pushgateway"
+  project: lstm-transfer
+  domain: hydrology
+  min_interval_sec: 10                                # LAB_TELEMETRY_MIN_INTERVAL
+  pushgateway:
+    url: http://localhost:9091                        # LAB_TELEMETRY_PUSHGATEWAY_URL
+    job: lab_training
+    timeout_sec: 3
+    username: null                                    # LAB_TELEMETRY_PUSHGATEWAY_USER
+    password: null                                    # LAB_TELEMETRY_PUSHGATEWAY_PASSWORD
+  mlflow:                                             # stub backend, needs `pip install mlflow`
+    tracking_uri: null                                # MLFLOW_TRACKING_URI
+    experiment: lstm-transfer
