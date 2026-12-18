@@ -16,6 +16,8 @@ model `LSTMStreamflow` (incl. parameter names, strict=True loading), `smooth_joi
 rows; fine-tuning reuses the pretraining scalers), metrics, coverage-filter rules, sampling rule,
 hyperparameters and the artifact files/format. All reference values live in
 `src/lstm_transfer_cluster_test/constants.py`. Changing any of them needs an explicit OK from the user.
+The coverage filter uses a 180+7 day window (`FILTER_SEQ_LEN`), not the training `SEQ_LEN=30`: that is how the
+Colab basin list was built, and with it N=300/seed 42 reproduces the Colab log exactly (user decision 2026-12-18).
 
 ## Data rules
 - Never substitute data. UBA fine-tuning uses only `$DATA_ROOT/input_data_uba/{dynamic_forcings,attributes}.csv`

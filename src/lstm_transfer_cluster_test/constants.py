@@ -28,6 +28,11 @@ STATIC = ["gauge_lat", "gauge_lon", "area",
 
 SNOW_THRESHOLD = None
 
+# The coverage filter of the Colab basin list was computed with SEQ_LEN=180 (an earlier setting);
+# training then used SEQ_LEN=30. With FILTER_SEQ_LEN=180 the N=300 / seed 42 sample reproduces the Colab
+# log exactly (rows 2298098/219264/842103, windows 2149107/202590). Decision of 2026-12-18: keep 180.
+FILTER_SEQ_LEN, FILTER_HORIZON = 180, 7
+
 COV_TRAIN, COV_VAL, COV_TEST = 0.5, 0.5, 0.5
 MIN_WIN_TRAIN, MIN_WIN_VAL, MIN_WIN_TEST = 400, 50, 150
 
