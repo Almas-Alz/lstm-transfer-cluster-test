@@ -21,6 +21,7 @@ from . import prepare as P
 from .dataset import StreamflowDataset, batch_bytes
 from .losses import NSEStarLoss
 from .model import LSTMStreamflow, count_params
+from .compare import pretrain_tables  # noqa: F401  (re-export: notebooks call PL.pretrain_tables)
 from .resources import auto_num_workers, fmt_bytes, gpu_memory, process_peak
 from .runs import (CHECKPOINT, find_resumable, load_json, pretrain_parent, read_status, rel_to,
                    new_run_dir, resolve_run, save_json, setup_logging, write_status)
@@ -279,19 +280,6 @@ def summarize_pretrain(per: pd.DataFrame, horizon: int) -> dict:
         out["nse_median_by_region_lead1"] = g.median().round(4).to_dict()
         out["n_by_region"] = ok.groupby("region").size().to_dict()
     return out
-
-
-def pretrain_tables(per: pd.DataFrame, horizon: int) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(mean/median NSE per lead, mean NSE lead 1 by region) - the reference printout as tables."""
-    ok = per[per["status"] == "ok"]
-    leads = pd.DataFrame({
-        "NSE mean": [ok[f"stream_nse_lead{h}"].mean() for h in range(1, horizon + 1)],
-        "NSE median": [ok[f"stream_nse_lead{h}"].median() for h in range(1, horizon + 1)],
-        "KGE median": [ok[f"stream_kge_lead{h}"].median() for h in range(1, horizon + 1)],
-    }, index=pd.Index(range(1, horizon + 1), name="lead")).round(3)
-    reg = ok.groupby("region")["stream_nse_lead1"].agg(["count", "mean", "median"]).round(3)
-    reg.index = [C.REGION_DISPLAY.get(r, r) for r in reg.index]
-    return leads, reg
 
 
 def _hist_from_files(rd) -> dict:
@@ -588,6 +576,19 @@ def evaluate_finetune(sess: FinetuneSession) -> pd.DataFrame:
     t = pd.concat({"fine-tuned": metrics_table(ft, H), "zero-shot": metrics_table(zs, H)}, axis=1)
     log.info("UBA test NSE lead1: fine-tuned %.3f | zero-shot %.3f", ft["stream_nse_lead1"], zs["stream_nse_lead1"])
     return t
+
+
+def find_finetune_for(settings: Settings, pretrain_run, smoke: bool, seed: int = 42,
+                      freeze_shared: bool = False) -> Path | None:
+    """Newest finished fine-tuning run made from ``pretrain_run`` with this seed / freeze setting."""
+    base = settings.runs_root / ("smoke" if smoke else "") / "finetune"
+    pre_rel = rel_to(pretrain_run, settings.runs_root)
+    for r in sorted(list_runs(base, "*/*/n*/seed*/seq*", statuses=("finished",)), key=lambda p: p.name, reverse=True):
+        c = load_json(r / "config.json") if (r / "config.json").exists() else {}
+        if (c.get("pretrained_run_dir") == pre_rel and c.get("seed") == seed
+                and bool(c.get("freeze_shared")) == bool(freeze_shared)):
+            return r
+    return None
 
 
 def run_finetune(cfg: C.FinetuneConfig, settings: Settings | None = None, pretrained_run="latest",

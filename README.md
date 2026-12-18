@@ -32,13 +32,16 @@
 
 > **Самый простой путь на сервер:** [standalone/lstm_transfer_all_in_one.ipynb](standalone/lstm_transfer_all_in_one.ipynb)
 > весь код в одном ноутбуке. Загрузите его и `cluster_data.tar` в JupyterLab и выполните «Run All»
-> (см. [standalone/README.md](standalone/README.md)).
+> (см. [standalone/README.md](standalone/README.md)). На кластере DGX Spark ноутбук по умолчанию учит каждое N
+> на отдельном GPU-воркере через Ray (`EXECUTION = "ray"`, модуль `ray_runner.py`); на обычном сервере с GPU —
+> `EXECUTION = "local"`.
 
 
 ```
 config/settings.example.yaml   шаблон настроек (копия settings.yaml — не в git)
 src/lstm_transfer_cluster_test/ общий пакет: settings, constants, prepare, data, uba, dataset, scaling,
-                               model, losses, metrics, training, runs, pipelines, compare, plotting, resources
+                               model, losses, metrics, training, runs, pipelines, compare, plotting, resources,
+                               ray_runner (обучение на Ray-кластере DGX Spark)
 src/lab_telemetry/             телеметрия обучения для всей лаборатории (только stdlib, от проекта не зависит)
 notebooks/01_prepare_data      подготовка данных (один раз)
 notebooks/02_pretrain          pretraining на N бассейнах
@@ -250,6 +253,10 @@ bash scripts/smoke_all.sh                          # вся цепочка + н�
 
 ## JupyterHub на кластере
 
+> **Кластер DGX Spark (Ray)**: GPU там у Ray-воркеров, не у ноутбука. Используйте
+> [standalone/lstm_transfer_all_in_one.ipynb](standalone/lstm_transfer_all_in_one.ipynb) с `EXECUTION = "ray"`
+> (инструкция — [standalone/README.md](standalone/README.md)). Шаги ниже — для JupyterHub, где GPU есть у самого ядра.
+
 1. **Окружение** — один раз, в терминале JupyterHub:
    ```bash
    curl -LsSf https://astral.sh/uv/install.sh | sh      # uv в ~/.local/bin, если его нет
@@ -394,7 +401,7 @@ with TrainingReporter(project="kk-ner", domain="nlp", model_name="bert-base-kk",
 ## Тесты и smoke-проверка
 
 ```bash
-uv run pytest -q                 # 45 тестов, ~15 с, на синтетических данных из tests/fixtures (CPU)
+uv run pytest -q                 # 50 тестов, ~25 с, на синтетических данных из tests/fixtures (CPU)
 uv run pytest -q -m data         # проверки на реальных данных: числа N=300 и UBA из логов Colab (пропускаются без данных)
 bash scripts/smoke_all.sh        # prepare -> pretrain smoke -> kill -9 + resume -> finetune smoke -> ноутбуки 01-04 -> телеметрия -> pytest
 ```
@@ -410,7 +417,9 @@ bash scripts/smoke_all.sh        # prepare -> pretrain smoke -> kill -9 + resume
 * FT использует скейлеры pretrain: любой `fit` во время FT роняет тест;
 * проверка UBA (нет столбца, 2 строки attributes, NaN в статике, дубли дат, `column_map`);
 * телеметрия без сервера; исключение → `failed`; формат Pushgateway; cleanup;
-* метрики дашборда ⊆ метрик пакета; отсутствие путей Colab.
+* метрики дашборда ⊆ метрик пакета; отсутствие путей Colab;
+* `ray_runner` без кластера: распаковка архива с проверкой сумм, бэкап run dirs туда и обратно, выбор CPU на N,
+  `NTrainer.run` на синтетике (pretrain + FT), восстановление из бэкапа без повторного обучения.
 
 ## Отличия от эталона
 

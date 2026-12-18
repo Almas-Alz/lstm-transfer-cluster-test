@@ -28,6 +28,9 @@ dev = [
     "nbconvert>=7.16",
     "nbformat>=5.10",
 ]
+ray = [
+    "ray[client,default]==2.46.0",
+]
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu128" }]

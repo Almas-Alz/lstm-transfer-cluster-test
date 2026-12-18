@@ -355,7 +355,10 @@ def load_sample(prepared_dir, n: int, seed: int = C.SAMPLE_SEED) -> list[str]:
     """Basin list for N from ``samples/`` (built and saved on first use, e.g. N=1500)."""
     fp = sample_path(prepared_dir, n, seed)
     if not fp.exists():
-        save_sample(prepared_dir, n, seed)
+        try:
+            save_sample(prepared_dir, n, seed)
+        except OSError:                       # read-only data dir (e.g. /shared/datasets): build, do not save
+            return make_nested_sample(prepared_dir, n, seed)
     return json.loads(fp.read_text())["basins"]
 
 

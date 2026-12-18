@@ -93,3 +93,28 @@ def headline(table: pd.DataFrame) -> pd.DataFrame:
             "ft_kge_lead1": "UBA FT KGE L1", "best_epoch": "pre best ep", "ft_best_epoch": "FT best ep"}
     have = [c for c in cols if c in table.columns]
     return table[have].rename(columns=cols)
+
+
+def pretrain_tables(per: pd.DataFrame, horizon: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(mean/median NSE per lead, mean NSE lead 1 by region) - the reference printout as tables."""
+    ok = per[per["status"] == "ok"]
+    leads = pd.DataFrame({
+        "NSE mean": [ok[f"stream_nse_lead{h}"].mean() for h in range(1, horizon + 1)],
+        "NSE median": [ok[f"stream_nse_lead{h}"].median() for h in range(1, horizon + 1)],
+        "KGE median": [ok[f"stream_kge_lead{h}"].median() for h in range(1, horizon + 1)],
+    }, index=pd.Index(range(1, horizon + 1), name="lead")).round(3)
+    reg = ok.groupby("region")["stream_nse_lead1"].agg(["count", "mean", "median"]).round(3)
+    reg.index = [C.REGION_DISPLAY.get(r, r) for r in reg.index]
+    return leads, reg
+
+
+def load_history(run_dir) -> dict:
+    """Learning-curve dict (as returned by training.fit) from a run dir's history.json - no torch needed.
+    best_epoch = epoch with the lowest val loss (early stopping restores exactly that one)."""
+    fp = Path(run_dir) / "history.json"
+    rows = load_json(fp) if fp.exists() else []
+    val = [r["val_loss"] for r in rows]
+    best = int(np.nanargmin(val)) + 1 if val else -1
+    return {"train": [r["train_loss"] for r in rows], "val": val,
+            "val_nse_median": [r.get("val_nse_median") for r in rows],
+            "best_epoch": best, "best_val": val[best - 1] if val else float("nan"), "epochs_run": len(rows)}

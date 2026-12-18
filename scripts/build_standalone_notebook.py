@@ -3,6 +3,11 @@
 (src/lstm_transfer_cluster_test + src/lab_telemetry as %%writefile cells), so it can be uploaded to any
 JupyterLab (no git, no uv) next to cluster_data.tar and run with "Run All".
 
+Two execution modes (parameter EXECUTION):
+* "ray"   - the lab's DGX Spark cluster: the notebook pod is a Ray Client driver without GPU; every N is
+            trained on its own GPU worker (ray_runner.launch), results are copied back into RESULTS_ROOT;
+* "local" - the notebook kernel itself has the GPU (any ordinary JupyterLab / workstation).
+
     uv run python scripts/build_standalone_notebook.py      # re-run after every code change
 """
 from pathlib import Path
@@ -30,47 +35,68 @@ def code(s, tags=None):
 
 
 md(r"""
-# LSTM transfer CAMELS → UBA-KZ: всё в одном ноутбуке
+# LSTM transfer CAMELS → UBA-KZ: всё в одном ноутбуке (кластер DGX Spark / Ray)
 
-Самодостаточная версия проекта для JupyterLab на сервере: без git, uv и установки пакета.
+Самодостаточная версия проекта: без git, uv и установки пакета. Код пакета записывается из ячеек этого ноутбука.
 
-**Как запустить**
-1. Загрузите в одну папку JupyterLab (кнопка **Upload**, стрелка вверх, или перетаскиванием)
-   **этот ноутбук** и **`cluster_data.tar`**. Архив делается локально командой
-   `bash scripts/pack_for_cluster.sh` или скачивается из релиза `data-v1` на GitHub.
-   Вместо архива можно указать `GITHUB_TOKEN` ниже: ноутбук скачает данные сам.
-2. Выберите ядро с Python 3.10+ и GPU.
-3. **Run All**. Первый прогон — с `SMOKE_TEST = True` (около 1–2 минут): проверка, что всё работает.
-4. Для настоящих запусков: `SMOKE_TEST = False`, снова **Run All**.
+**Режимы** (параметр `EXECUTION`):
+* **`"ray"`** — по умолчанию, кластер DGX Spark. Ноутбук работает как клиент Ray, своего GPU у него нет.
+  * Каждое N учится на отдельном GPU-воркере (GB10): pretraining, затем fine-tuning на UBA-KZ.
+  * Разные N идут параллельно, до `MAX_PARALLEL` штук.
+  * Код уходит на воркеры автоматически.
+  * Данные воркеры читают из `/shared/datasets/lstm_transfer`, если администратор их туда опубликовал. Иначе архив `cluster_data.tar` один раз передаётся через Ray.
+  * Результаты копируются обратно в `RESULTS_ROOT`: по умолчанию `/research/spark-04/lstm_runs`.
+* **`"local"`** — GPU есть у самого ядра (обычный JupyterLab или рабочая станция): всё считается прямо здесь.
 
-Что произойдёт:
-* **Окружение:** проверяются библиотеки; недостающие ставятся через `pip install --user`.
-* **Код:** записывается в папку `lstm_code/` рядом с ноутбуком. Это тот же протестированный код, что в репозитории.
-* **Данные:** архив распаковывается в `DATA_ROOT`, контрольные суммы сверяются.
-* **Pretraining:** для каждого N из списка, затем fine-tuning на UBA-KZ, затем таблица и графики «метрика от N».
+**Как запустить на DGX**
+1. Загрузите в одну папку JupyterLab **этот ноутбук** и **`cluster_data.tar`** (кнопка **Upload**).
+   * Архив не нужен, если данные уже лежат в `/shared/datasets/lstm_transfer`.
+   * Вместо архива можно указать `GITHUB_TOKEN`: ноутбук скачает данные сам.
+2. Ядро **Python 3.12** (как на кластере).
+3. **Run All**. Первый прогон — с `SMOKE_TEST = True` (несколько минут): проверка всей цепочки.
+   * Если ноутбук поставил `ray[client]==2.46.0` и попросил перезапустить ядро: **Kernel → Restart**, затем снова **Run All**.
+4. Настоящий запуск: `SMOKE_TEST = False`, затем **Run All**.
 
-**Если сессия оборвалась** (закрыли вкладку, перезапустилось ядро): просто снова **Run All**.
-* Завершённые N пропускаются.
-* Незавершённые продолжаются с последней эпохи (`checkpoint_last.pt` после каждой эпохи, `RESUME = "auto"`).
-* Пока ядро работает, обучение идёт и при закрытой вкладке. Ход обучения пишется в `train.log` в папке каждого запуска.
+**Важно для режима Ray**
+* **Ядро должно оставаться живым**, пока идёт обучение: если ядро умрёт, Ray остановит воркеры этого ноутбука.
+  Вкладку браузера закрывать можно. Ход обучения:
+  * пишется в `RESULTS_ROOT/ray_launch.log`;
+  * каждые `BACKUP_EVERY_SEC` секунд копируется в `RESULTS_ROOT`: `train.log`, `history.csv`, `checkpoint_last.pt`.
+* **Если всё же оборвалось** (умерло ядро, нажали Stop, перезапустился под): снова **Run All**.
+  * Готовые N пропускаются.
+  * Незавершённые продолжаются с последней сохранённой эпохи, на любом свободном GPU.
+* **GPU освобождаются**, как только N досчитано, и при остановке ячейки.
 """)
 
 code(r"""
 # ===================== ПАРАМЕТРЫ =====================
+EXECUTION = "ray"                  # "ray": GPU-воркеры кластера DGX Spark | "local": GPU этого ядра
 SMOKE_TEST = True                  # True: быстрая проверка (N из N_LIST_SMOKE, 2 эпохи по 20 батчей)
 N_LIST = [100, 300, 500, 1000]     # число pretraining-бассейнов для настоящих запусков (выборки вложенные)
 N_LIST_SMOKE = [10, 20]
 SEED = 42                          # seed обучения и выборки бассейнов (как в Colab)
 RUN_PRETRAIN = True
 RUN_FINETUNE = True
-RESUME = "auto"                    # "auto": продолжить незавершённый запуск, иначе новый | False: всегда новый
 SKIP_FINISHED = True               # не повторять N, для которых уже есть завершённый запуск
 
-DATA_ROOT = "~/data"               # куда распаковать / где уже лежат prepared/ и input_data_uba/
-RUNS_ROOT = "~/lstm_runs"          # папки запусков (модели, метрики, логи)
-DATA_ARCHIVE = "cluster_data.tar"  # архив рядом с ноутбуком (или полный путь)
+# --- где что лежит
+RESULTS_ROOT = "auto"              # папки запусков (модели, метрики, логи). auto: /research/spark-04/lstm_runs,
+                                   # если этот диск смонтирован и доступен на запись, иначе ~/lstm_runs
+DATA_ARCHIVE = "cluster_data.tar"  # архив с данными рядом с ноутбуком (или полный путь)
 GITHUB_TOKEN = ""                  # если архива нет: токен (Contents: Read-only) для скачивания релиза data-v1
+DATA_ROOT = "~/data"               # только для режима local: куда распаковать архив
 
+# --- кластер (EXECUTION="ray")
+RAY_ADDRESS = "ray://dgx-ray-pytorch-head-svc.dgx-ray-test.svc:10001"
+SHARED_DATA_DIR = "/shared/datasets/lstm_transfer"  # данные, опубликованные администратором (видны воркерам)
+MAX_PARALLEL = 4                   # сколько N учить одновременно (по 1 GPU; в кластере 6 GPU, он общий)
+BACKUP_EVERY_SEC = 180             # как часто копировать промежуточное состояние в RESULTS_ROOT
+RAY_NUM_CPUS = "auto"              # CPU на одно N; auto: сколько есть у GPU-воркеров, но не больше 4
+WORKER_PIP = "auto"                # auto: доставить на воркеры недостающие библиотеки (pip) | []: не ставить
+
+# --- обучение
+RESUME = "auto"                    # "auto": продолжить незавершённый запуск, иначе новый | False: всегда новый
+                                   # (в режиме ray незавершённые запуски продолжаются всегда)
 DEVICE = "auto"                    # auto | cuda | cpu
 NUM_WORKERS = "auto"               # auto | 0, 1, 2...  (при ошибках shared memory поставьте 0)
 AMP = "none"                       # none (как в Colab) | bf16
@@ -82,40 +108,75 @@ md("## 1. Окружение")
 code(r"""
 import importlib, importlib.util, site, subprocess, sys
 
-NEED = {"numpy": "numpy", "pandas": "pandas>=2.2", "pyarrow": "pyarrow>=17", "sklearn": "scikit-learn",
-        "matplotlib": "matplotlib", "tqdm": "tqdm", "yaml": "pyyaml", "psutil": "psutil"}
-missing = [pip for mod, pip in NEED.items() if importlib.util.find_spec(mod) is None]
-import pandas as _pd
-if tuple(int(x) for x in _pd.__version__.split(".")[:2]) < (2, 2):
-    missing.append("pandas>=2.2")
-if missing:
-    print("installing:", missing)
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--user", "-q", *missing])
-if importlib.util.find_spec("torch") is None:
-    print("torch not found -> installing torch (CUDA 12.8 wheels, ~3 GB)")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--user", "-q", "torch",
-                           "--index-url", "https://download.pytorch.org/whl/cu128"])
-site.addsitedir(site.getusersitepackages())
-importlib.invalidate_caches()
+assert EXECUTION in ("ray", "local"), f"EXECUTION = {EXECUTION!r}: нужно 'ray' или 'local'"
+RAY_VERSION = "2.46.0"             # версия Ray на кластере: клиент должен совпадать
 
-import numpy, pandas, pyarrow, sklearn, torch
-print(f"python {sys.version.split()[0]} | numpy {numpy.__version__} | pandas {pandas.__version__} | "
-      f"pyarrow {pyarrow.__version__} | sklearn {sklearn.__version__} | torch {torch.__version__}")
-if torch.cuda.is_available():
-    cap = torch.cuda.get_device_capability(0)
-    print(f"GPU: {torch.cuda.get_device_name(0)} (sm_{cap[0]}{cap[1]}), "
-          f"{torch.cuda.get_device_properties(0).total_memory / 2**30:.1f} GB")
-    if f"sm_{cap[0]}{cap[1]}" not in torch.cuda.get_arch_list():
-        print(f"!! эта сборка torch не поддерживает sm_{cap[0]}{cap[1]} (есть {torch.cuda.get_arch_list()}). "
-              "Нужен torch с CUDA 12.8: pip install --user torch --index-url https://download.pytorch.org/whl/cu128")
+
+def pip_install(*pkgs):
+    print("pip install", *pkgs)
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
+    except subprocess.CalledProcessError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--user", "-q", *pkgs])
+        site.addsitedir(site.getusersitepackages())
+    importlib.invalidate_caches()
+
+
+# notebook side: in "ray" mode only results/plots are handled here (no torch needed)
+NEED = {"numpy": "numpy", "pandas": "pandas>=2.2", "matplotlib": "matplotlib", "yaml": "pyyaml"}
+if EXECUTION == "local":
+    NEED.update({"pyarrow": "pyarrow>=17", "sklearn": "scikit-learn", "tqdm": "tqdm", "psutil": "psutil"})
+missing = [pip for mod, pip in NEED.items() if importlib.util.find_spec(mod) is None]
+if importlib.util.find_spec("pandas") is not None:
+    import pandas as _pd
+    if tuple(int(x) for x in _pd.__version__.split(".")[:2]) < (2, 2):
+        missing.append("pandas>=2.2")
+if missing:
+    pip_install(*missing)
+
+if EXECUTION == "ray":
+    if sys.version_info[:2] != (3, 12):
+        print(f"!! Python {sys.version.split()[0]}: на кластере Python 3.12, Ray Client требует ту же версию. "
+              "Выберите ядро Python 3.12.")
+    try:
+        import ray
+        have = ray.__version__
+    except ImportError:
+        have = None
+    if have != RAY_VERSION:
+        pip_install(f"ray[client]=={RAY_VERSION}")
+        if have is not None:
+            raise RuntimeError(f"Был загружен ray {have}, установлен {RAY_VERSION}: перезапустите ядро "
+                               "(Kernel -> Restart) и снова Run All")
+        try:
+            import ray
+        except ImportError as e:
+            raise RuntimeError("ray установлен: перезапустите ядро (Kernel -> Restart) и снова Run All") from e
+    print(f"python {sys.version.split()[0]} | ray {ray.__version__}")
 else:
-    print("!! CUDA недоступна - обучение пойдёт на CPU (для полных запусков это слишком медленно)")
+    if importlib.util.find_spec("torch") is None:
+        print("torch not found -> installing torch (CUDA 12.8 wheels, ~3 GB)")
+        pip_install("torch", "--index-url", "https://download.pytorch.org/whl/cu128")
+    import numpy, pandas, pyarrow, sklearn, torch
+    print(f"python {sys.version.split()[0]} | numpy {numpy.__version__} | pandas {pandas.__version__} | "
+          f"pyarrow {pyarrow.__version__} | sklearn {sklearn.__version__} | torch {torch.__version__}")
+    if torch.cuda.is_available():
+        cap = torch.cuda.get_device_capability(0)
+        print(f"GPU: {torch.cuda.get_device_name(0)} (sm_{cap[0]}{cap[1]}), "
+              f"{torch.cuda.get_device_properties(0).total_memory / 2**30:.1f} GB")
+        if f"sm_{cap[0]}{cap[1]}" not in torch.cuda.get_arch_list():
+            print(f"!! эта сборка torch не поддерживает sm_{cap[0]}{cap[1]} (есть {torch.cuda.get_arch_list()}). "
+                  "Нужен torch с CUDA 12.8: pip install torch --index-url https://download.pytorch.org/whl/cu128")
+    else:
+        print("!! CUDA недоступна - обучение пойдёт на CPU (для полных запусков это слишком медленно). "
+              "На кластере DGX используйте EXECUTION = 'ray'.")
 """)
 
 md(f"""
 ## 2. Код проекта
 
-Ячейки ниже записывают пакет в `{CODE_DIR}/` рядом с ноутбуком. Менять в них ничего не нужно; можно свернуть.
+Ячейки ниже записывают пакет в `{CODE_DIR}/` рядом с ноутбуком. Это тот же протестированный код, что в
+репозитории; менять в них ничего не нужно, можно свернуть. В режиме Ray эта же папка уходит на GPU-воркеры.
 """)
 code(f"""
 import os
@@ -130,6 +191,7 @@ for pkg in PACKAGES:
 code(f"""
 import importlib, os, sys
 CODE = os.path.abspath({CODE_DIR!r})
+CODE_DIRS = [os.path.join(CODE, p) for p in {PACKAGES!r}]
 if CODE not in sys.path:
     sys.path.insert(0, CODE)
 for m in [m for m in sys.modules if m.split(".")[0] in {PACKAGES!r}]:
@@ -140,14 +202,61 @@ import lstm_transfer_cluster_test, lab_telemetry
 print("code:", os.path.dirname(lstm_transfer_cluster_test.__file__))
 """)
 
-md("## 3. Данные и настройки")
+md("""
+## 3. Результаты, кластер, данные
+
+`RESULTS_ROOT` — куда сохраняются папки запусков. На DGX это ваш диск `/research/spark-NN`: он виден только
+ноутбуку, и каждая машина хранит свои файлы. Поэтому указывайте всегда один и тот же.
+""")
 code(r"""
-import hashlib, json, tarfile, urllib.request
 from pathlib import Path
 
-data_root = Path(DATA_ROOT).expanduser()
-prepared_ok = (data_root / "prepared" / "caravan5_filterseq180_h7" / "dynamic.parquet").exists()
-uba_ok = all((data_root / "input_data_uba" / f).exists() for f in ("dynamic_forcings.csv", "attributes.csv"))
+
+def _writable_dir(p):
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        t = p / ".write_test"
+        t.write_text("ok"); t.unlink()
+        return True
+    except OSError:
+        return False
+
+
+if RESULTS_ROOT == "auto":
+    research = Path("/research/spark-04")
+    runs_root = research / "lstm_runs" if research.is_mount() and _writable_dir(research / "lstm_runs") \
+        else Path("~/lstm_runs").expanduser()
+else:
+    runs_root = Path(RESULTS_ROOT).expanduser()
+if not _writable_dir(runs_root):
+    raise PermissionError(f"нет доступа на запись в {runs_root}: укажите RESULTS_ROOT")
+print("results:", runs_root)
+""")
+code(r"""
+import json
+from lstm_transfer_cluster_test import ray_runner as RR
+
+if EXECUTION == "ray":
+    RR.connect(RAY_ADDRESS, code_dirs=CODE_DIRS)
+    import pandas as pd
+    nodes = RR.cluster_overview()
+    display(pd.DataFrame(nodes))
+    print("GPU всего:", sum(n["GPU"] for n in nodes), "| свободно сейчас:", ray.available_resources().get("GPU", 0))
+    print("проверка GPU-воркера (ждёт свободный GPU) ...")
+    worker = RR.probe(SHARED_DATA_DIR)
+    print(json.dumps({k: v for k, v in worker.items() if k != "shared_datasets_listing"}, indent=1))
+    if not worker.get("cuda_test"):
+        raise RuntimeError(f"CUDA на воркере {worker.get('host')} не работает: {worker.get('cuda_error')} - "
+                           "сообщите администратору (имя воркера и время)")
+    worker_pip = RR.missing_worker_packages(worker) if WORKER_PIP == "auto" else list(WORKER_PIP)
+    print("на воркеры будет доставлено через pip:", worker_pip or "ничего")
+    print("/shared/datasets:", worker.get("shared_datasets_listing"))
+else:
+    print("EXECUTION = 'local': кластер не используется")
+""")
+code(r"""
+import hashlib, tarfile, urllib.request
+
 
 def _download_release(dest, token, repo="Almas-Alz/lstm-transfer-cluster-test", tag="data-v1", name="cluster_data.tar"):
     h = {"Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"}
@@ -156,136 +265,174 @@ def _download_release(dest, token, repo="Almas-Alz/lstm-transfer-cluster-test", 
     asset = next(a for a in rel["assets"] if a["name"] == name)
     req = urllib.request.Request(asset["url"], headers={**h, "Accept": "application/octet-stream"})
     print(f"downloading {name} ({asset['size'] / 2**20:.0f} MB) ...")
+    dest.parent.mkdir(parents=True, exist_ok=True)
     with urllib.request.urlopen(req, timeout=600) as r, open(dest, "wb") as f:
         while chunk := r.read(1 << 22):
             f.write(chunk)
     return dest
 
-if not (prepared_ok and uba_ok):
+
+def _archive():
     arch = Path(DATA_ARCHIVE).expanduser()
     if not arch.exists() and GITHUB_TOKEN:
-        data_root.mkdir(parents=True, exist_ok=True)
-        arch = _download_release(data_root / "cluster_data.tar", GITHUB_TOKEN)
+        arch = _download_release(Path("~/cluster_data.tar").expanduser(), GITHUB_TOKEN)
     if not arch.exists():
         raise FileNotFoundError(
-            f"Нет данных в {data_root} и нет архива {arch.resolve()}. Загрузите cluster_data.tar рядом с ноутбуком "
-            "(Upload в JupyterLab) или укажите GITHUB_TOKEN / DATA_ARCHIVE в параметрах.")
-    print(f"unpacking {arch} -> {data_root}")
-    data_root.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(arch) as t:
-        t.extractall(data_root, filter="data") if hasattr(tarfile, "data_filter") else t.extractall(data_root)
-    bad = []
-    for line in (data_root / "SHA256SUMS").read_text().splitlines():
-        digest, name = line.split(maxsplit=1)
-        h = hashlib.sha256()
-        with open(data_root / name.strip(), "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 22), b""):
-                h.update(chunk)
-        if h.hexdigest() != digest:
-            bad.append(name)
-    if bad:
-        raise RuntimeError(f"контрольные суммы не совпали: {bad} - архив повреждён, загрузите его заново")
-    print("checksums OK")
-print("data root:", data_root)
-for p in sorted((data_root / "prepared").glob("*/*")) + sorted((data_root / "input_data_uba").glob("*")):
-    if p.is_file():
-        print(f"  {p.relative_to(data_root)}  {p.stat().st_size / 2**20:.1f} MB")
+            f"Нет архива {arch.resolve()}. Загрузите cluster_data.tar рядом с ноутбуком (Upload в JupyterLab), "
+            "укажите GITHUB_TOKEN / DATA_ARCHIVE в параметрах"
+            + (" или попросите администратора опубликовать данные в " + SHARED_DATA_DIR if EXECUTION == "ray" else ""))
+    return arch
+
+
+if EXECUTION == "ray":
+    data_root = Path(SHARED_DATA_DIR)
+    if worker.get("shared_data"):
+        archive_for_workers = None
+        print(f"воркеры читают данные из {SHARED_DATA_DIR}")
+    else:
+        archive_for_workers = _archive()
+        print(f"в {SHARED_DATA_DIR} данных нет -> {archive_for_workers.name} "
+              f"({archive_for_workers.stat().st_size / 2**20:.0f} MB) будет передан воркерам через Ray "
+              "и распакован у них в /tmp (контрольные суммы проверяются)")
+else:
+    data_root = Path(DATA_ROOT).expanduser()
+    if not RR.data_complete(data_root):
+        arch = _archive()
+        print(f"unpacking {arch} -> {data_root}")
+        RR.extract_archive(arch, data_root)          # raises if a SHA256SUMS checksum does not match
+        print("checksums OK")
+    print("data root:", data_root)
+    for p in sorted((data_root / "prepared").glob("*/*")) + sorted((data_root / "input_data_uba").glob("*")):
+        if p.is_file():
+            print(f"  {p.relative_to(data_root)}  {p.stat().st_size / 2**20:.1f} MB")
 """)
 code(r"""
 import yaml
 from lstm_transfer_cluster_test.settings import load_settings
 
+compute = {"device": DEVICE, "num_workers": NUM_WORKERS, "amp": AMP}
+telemetry = {"backends": list(TELEMETRY_BACKENDS), "project": "lstm-transfer", "domain": "hydrology",
+             "min_interval_sec": 10, "pushgateway": {"url": PUSHGATEWAY_URL, "job": "lab_training"}}
 settings_file = Path(CODE) / "settings.yaml"
-settings_file.write_text(yaml.safe_dump({
-    "paths": {"data_root": str(data_root), "runs_root": str(Path(RUNS_ROOT).expanduser())},
-    "compute": {"device": DEVICE, "num_workers": NUM_WORKERS, "amp": AMP},
-    "telemetry": {"backends": list(TELEMETRY_BACKENDS), "project": "lstm-transfer", "domain": "hydrology",
-                  "min_interval_sec": 10, "pushgateway": {"url": PUSHGATEWAY_URL, "job": "lab_training"}},
-}))
+settings_file.write_text(yaml.safe_dump({"paths": {"data_root": str(data_root), "runs_root": str(runs_root)},
+                                         "compute": compute, "telemetry": telemetry}))
 settings = load_settings(settings_file)
 print(settings.describe())
+n_list = N_LIST_SMOKE if SMOKE_TEST else N_LIST
+stages = tuple(s for s, on in (("pretrain", RUN_PRETRAIN), ("finetune", RUN_FINETUNE)) if on)
+print("N:", n_list, "| stages:", stages, "| smoke:", SMOKE_TEST)
 """)
 
 md("""
-## 4. Pretraining для каждого N
+## 4. Обучение: pretraining для каждого N, затем fine-tuning на UBA-KZ
 
-Модель, loss, сплиты, признаки, скейлеры и гиперпараметры — как в эталонном Colab-ноутбуке
-(50 эпох, early stopping 15, batch 512, lr 1e-4). Ориентир по времени: N=1000 — около 3–4 минут на эпоху
-на RTX 4050.
+Модель, loss, сплиты, признаки, скейлеры и гиперпараметры — как в эталонном Colab-ноутбуке:
+50 эпох, early stopping 15, batch 512, lr 1e-4. Ориентир по времени — около 3–4 минут на эпоху для N=1000 на RTX 4050.
+
+Fine-tuning:
+* Использует только собственные данные `input_data_uba` (не Caravan `ubakz`).
+* Веса загружаются со `strict=True`, скейлеры берутся из pretrain-run.
+* Перед обучением данные проверяются. При ошибках обучение останавливается с понятным сообщением, предупреждения только выводятся.
+* Для сравнения считается и zero-shot: pretrain-модель без дообучения.
+
+**Режим Ray.**
+* Ячейка печатает, на каком воркере идёт каждое N, и каждые `BACKUP_EVERY_SEC` секунд — эпоху, val loss и val NSE.
+* Остановить можно кнопкой **Stop**: последнее состояние сохранится, GPU освободятся, а следующий **Run All** продолжит.
+""")
+code(r"""
+import time
+
+ray_results = {}
+if EXECUTION == "ray" and stages:
+    launch_log = runs_root / "ray_launch.log"
+
+    def log(msg):
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}"
+        print(line, flush=True)
+        with open(launch_log, "a") as f:
+            f.write(line + "\n")
+
+    log(f"launch: N={n_list} smoke={SMOKE_TEST} seed={SEED} stages={stages} -> {runs_root}")
+    ray_results = RR.launch(n_list, results_dir=runs_root, smoke=SMOKE_TEST, seed=SEED,
+                            shared_dir=SHARED_DATA_DIR, archive=archive_for_workers,
+                            max_parallel=MAX_PARALLEL, backup_every=BACKUP_EVERY_SEC,
+                            compute=compute, telemetry=telemetry, pip=worker_pip, num_cpus=RAY_NUM_CPUS,
+                            skip_finished=SKIP_FINISHED, stages=stages, log=log)
+    failed = {n: r["error"] for n, r in ray_results.items() if "error" in r}
+    if failed:
+        print("\n!! с ошибкой:", list(failed), "- текст ошибки выше; уже сохранённое лежит в", runs_root)
 """)
 code(r"""
 import matplotlib.pyplot as plt
-from lstm_transfer_cluster_test import constants as C, pipelines as PL, plotting, prepare as P
+import pandas as pd
+from lstm_transfer_cluster_test import compare as CMP, constants as C, plotting
 
-n_list = N_LIST_SMOKE if SMOKE_TEST else N_LIST
-prepared_dir = P.default_prepared_dir(settings.prepared_root)
-print("samples:", {n: P.region_counts(P.load_sample(prepared_dir, n, SEED)) for n in n_list})
-
-pre_runs = {}
-if RUN_PRETRAIN:
+if EXECUTION == "ray":                   # per-N results, read from the files copied back to RESULTS_ROOT
+    for n in n_list:
+        st = RR.local_status(runs_root, n, SEED, SMOKE_TEST)
+        print(f"\n===== N={n}")
+        if st["pretrain"] is None:
+            print("  pretraining не завершён", "-", ray_results.get(n, {}).get("error", "")[:300])
+            continue
+        print("  pretrain run:", st["pretrain"])
+        plotting.learning_curves(CMP.load_history(st["pretrain"]), f"pretrain N={n}")
+        plt.show()
+        by_lead, by_region = CMP.pretrain_tables(pd.read_csv(st["pretrain"] / "test_metrics_per_basin.csv"), C.HORIZON)
+        display(by_lead); display(by_region)
+        if st["finetune"] is not None:
+            print("  fine-tune run:", st["finetune"])
+            plotting.learning_curves(CMP.load_history(st["finetune"]), f"fine-tuning UBA from N={n}")
+            plt.show()
+            pred = pd.read_csv(st["finetune"] / "predictions_test.csv", parse_dates=["issue_date", "target_date"])
+            plotting.obs_vs_pred(pred, leads=(1, 7), title=f"UBA-KZ test (pretrain N={n})")
+            plt.show()
+""")
+code(r"""
+if EXECUTION == "local" and RUN_PRETRAIN:
+    from lstm_transfer_cluster_test import pipelines as PL, prepare as P
+    prepared_dir = P.default_prepared_dir(settings.prepared_root)
+    print("samples:", {n: P.region_counts(P.load_sample(prepared_dir, n, SEED)) for n in n_list})
     for n in n_list:
         done = PL.find_pretrain_runs(settings, SMOKE_TEST, n, SEED)
         if done and SKIP_FINISHED:
             print(f"\n===== N={n}: already finished -> {done[0].name} (skip)")
-            pre_runs[n] = done[0]
             continue
         print(f"\n===== pretraining N={n}")
         cfg = C.PretrainConfig.create(smoke=SMOKE_TEST, n_basins=n, seed=SEED, sample_seed=SEED)
         sess = PL.run_pretrain(cfg, settings, resume=RESUME)
-        pre_runs[n] = sess.run_dir
         plotting.learning_curves(sess.hist, f"pretrain N={n}")
         plt.show()
         by_lead, by_region = PL.pretrain_tables(sess.per_basin, cfg.horizon)
         display(by_lead.round(3)); display(by_region.round(3))
-else:
-    pre_runs = {n: r[0] for n in n_list if (r := PL.find_pretrain_runs(settings, SMOKE_TEST, n, SEED))}
-print("\npretrain runs:", {n: str(p) for n, p in pre_runs.items()})
-""")
-
-md("""
-## 5. Fine-tuning на UBA-KZ
-
-Только собственные данные `input_data_uba` (не Caravan `ubakz`). Веса pretrain-модели загружаются со
-`strict=True`, скейлеры берутся из pretrain-run. Перед обучением выполняется проверка данных: при ошибках
-ноутбук остановится с понятным сообщением, предупреждения только выводятся. Для сравнения считается и zero-shot
-(pretrain-модель без дообучения).
 """)
 code(r"""
-from lstm_transfer_cluster_test.runs import list_runs, load_json, rel_to
-
-def finetuned_already(pre_dir):
-    base = settings.runs_root / ("smoke" if SMOKE_TEST else "") / "finetune"
-    pre_rel = rel_to(pre_dir, settings.runs_root)
-    for r in list_runs(base, "*/*/n*/seed*/seq*", statuses=("finished",)):
-        c = load_json(r / "config.json") if (r / "config.json").exists() else {}
-        if c.get("pretrained_run_dir") == pre_rel and c.get("seed") == SEED and not c.get("freeze_shared"):
-            return r
-    return None
-
-if RUN_FINETUNE:
-    for n, pre_dir in pre_runs.items():
-        prev = finetuned_already(pre_dir) if SKIP_FINISHED else None
+if EXECUTION == "local" and RUN_FINETUNE:
+    from lstm_transfer_cluster_test import pipelines as PL
+    for n in n_list:
+        pre = PL.find_pretrain_runs(settings, SMOKE_TEST, n, SEED)
+        if not pre:
+            print(f"\n===== N={n}: нет завершённого pretraining - fine-tuning пропущен")
+            continue
+        prev = PL.find_finetune_for(settings, pre[0], SMOKE_TEST, SEED) if SKIP_FINISHED else None
         if prev:
             print(f"\n===== FT from N={n}: already done -> {prev.name} (skip)")
             continue
         print(f"\n===== fine-tuning from N={n}")
-        ft = PL.run_finetune(C.FinetuneConfig.create(smoke=SMOKE_TEST, seed=SEED), settings, pretrained_run=pre_dir)
+        ft = PL.run_finetune(C.FinetuneConfig.create(smoke=SMOKE_TEST, seed=SEED), settings, pretrained_run=pre[0])
         plotting.learning_curves(ft.hist, f"fine-tuning UBA from N={n}")
         plt.show()
         plotting.obs_vs_pred(ft.predictions, leads=(1, 7), title=f"UBA-KZ test (pretrain N={n})")
         plt.show()
 """)
 
-md("## 6. Сравнение по N")
+md("## 5. Сравнение по N")
 code(r"""
-from lstm_transfer_cluster_test import compare as CMP
-
-pre = CMP.collect_pretrain(settings.runs_root, SMOKE_TEST, True)
-ftt = CMP.collect_finetune(settings.runs_root, SMOKE_TEST, True)
+pre = CMP.collect_pretrain(runs_root, SMOKE_TEST, True)
+ftt = CMP.collect_finetune(runs_root, SMOKE_TEST, True)
 if not ftt.empty:
     ftt = ftt[ftt["freeze_shared"] == False]
 table = CMP.comparison_table(pre, ftt)
-out = settings.runs_root / ("smoke" if SMOKE_TEST else "") / "compare"
+out = runs_root / ("smoke" if SMOKE_TEST else "") / "compare"
 out.mkdir(parents=True, exist_ok=True)
 table.to_csv(out / "comparison.csv", index=False)
 print("saved", out / "comparison.csv")
@@ -321,11 +468,21 @@ if len(table):
         plt.show()
         display(g.round(3))
 """)
+code(r"""
+if EXECUTION == "ray":
+    ray.shutdown()                   # disconnect from the cluster (all actors of this notebook are already gone)
+    print("Ray: disconnected")
+""")
 md("""
-**Где результаты:** `RUNS_ROOT/pretrain/...` и `RUNS_ROOT/finetune/...` (в smoke-режиме — `RUNS_ROOT/smoke/...`).
-* В каждой папке запуска: `model_state.pt`, `scalers.pkl`, конфиги, `history.csv`, `train.log`, метрики (`summary.json`,
-  `results_uba_test.json`, `predictions_test.csv`), `telemetry.jsonl`.
-* Сводная таблица: `RUNS_ROOT/compare/comparison.csv`.
+**Где результаты:** `RESULTS_ROOT/pretrain/...` и `RESULTS_ROOT/finetune/...`; в smoke-режиме — `RESULTS_ROOT/smoke/...`.
+
+В каждой папке запуска лежат:
+* `model_state.pt`, `scalers.pkl`, конфиги;
+* `history.csv`, `train.log`;
+* метрики: `summary.json`, `results_uba_test.json`, `predictions_test.csv`;
+* `telemetry.jsonl`.
+
+Сводная таблица — `RESULTS_ROOT/compare/comparison.csv`. Журнал запусков на кластере — `RESULTS_ROOT/ray_launch.log`.
 """)
 
 nb = new_notebook()
