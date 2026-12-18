@@ -55,8 +55,9 @@ md(r"""
    * Вместо архива можно указать `GITHUB_TOKEN`: ноутбук скачает данные сам.
 2. Штатное ядро **Python 3 (ipykernel)**, Python 3.12. Ray Client 2.46.0, pandas, matplotlib и pyyaml в нём
    уже установлены, ставить ничего не нужно. torch в ноутбуке нужен только для режима `local`.
-3. **Run → Run All Cells**. Первый прогон — с `SMOKE_TEST = True` (несколько минут): проверка всей цепочки.
-4. Настоящий запуск: `SMOKE_TEST = False`, затем **Run All**.
+3. **Run → Run All Cells** запускает полное обучение для N = 100, 300, 500, 1000 на четырёх GPU при их наличии.
+   Предобучение длится до 50 эпох, дообучение до 40. Ранняя остановка срабатывает после 15 и 8 эпох без улучшения соответственно.
+   Для короткой проверки перед запуском установите `SMOKE_TEST = True`.
 
 **Важно для режима Ray**
 * **Ядро должно оставаться живым**, пока идёт обучение: если ядро умрёт, Ray остановит воркеры этого ноутбука.
@@ -73,7 +74,7 @@ md(r"""
 code(r"""
 # ===================== ПАРАМЕТРЫ =====================
 EXECUTION = "ray"                  # "ray": GPU-воркеры кластера DGX Spark | "local": GPU этого ядра
-SMOKE_TEST = True                  # True: быстрая проверка (N из N_LIST_SMOKE, 2 эпохи по 20 батчей)
+SMOKE_TEST = False                 # True: быстрая проверка (N из N_LIST_SMOKE, 2 эпохи по 20 батчей)
 N_LIST = [100, 300, 500, 1000]     # число pretraining-бассейнов для настоящих запусков (выборки вложенные)
 N_LIST_SMOKE = [10, 20]
 SEED = 42                          # seed обучения и выборки бассейнов (как в Colab)
@@ -93,7 +94,7 @@ RAY_ADDRESS = "ray://dgx-ray-pytorch-head-svc.dgx-ray-test.svc:10001"
 SHARED_DATA_DIR = "/shared/datasets/lstm_transfer"  # данные, опубликованные администратором (видны воркерам)
 MAX_PARALLEL = 4                   # сколько N учить одновременно (по 1 GPU; в кластере 6 GPU, он общий)
 BACKUP_EVERY_SEC = 180             # как часто копировать промежуточное состояние в RESULTS_ROOT
-PROGRESS_EVERY_SEC = 30            # как часто спрашивать воркеры о ходе обучения (вывод + статистика JupyterLab)
+PROGRESS_EVERY_SEC = 5            # как часто спрашивать воркеры о ходе обучения (вывод + статистика JupyterLab)
 DGX_MONITOR = True                 # показывать запуски в «Статистике JupyterLab» (dgx_monitor.track), если он есть
 RAY_NUM_CPUS = "auto"              # CPU на одно N; auto: сколько есть у GPU-воркеров, но не больше 4
 WORKER_PIP = "auto"                # auto: доставить на воркеры недостающие библиотеки (pip) | []: не ставить
@@ -314,7 +315,7 @@ code(r"""
 import yaml
 from lstm_transfer_cluster_test.settings import load_settings
 
-compute = {"device": DEVICE, "num_workers": NUM_WORKERS, "amp": AMP}
+compute = {"device": "cuda" if EXECUTION == "ray" and DEVICE == "auto" else DEVICE, "num_workers": NUM_WORKERS, "amp": AMP}
 telemetry = {"backends": list(TELEMETRY_BACKENDS), "project": "lstm-transfer", "domain": "hydrology",
              "min_interval_sec": 10, "pushgateway": {"url": PUSHGATEWAY_URL, "job": "lab_training"}}
 settings_file = Path(CODE) / "settings.yaml"
@@ -341,7 +342,8 @@ Fine-tuning:
 
 **Режим Ray.**
 * Ячейка печатает, на каком воркере идёт каждое N, и после каждой эпохи — val loss, val NSE и пик памяти GPU
-  (воркеры опрашиваются каждые `PROGRESS_EVERY_SEC` секунд). Те же числа уходят в «Статистику JupyterLab».
+  (воркеры опрашиваются каждые `PROGRESS_EVERY_SEC` секунд). Для каждой эпохи ядро отправляет в `dgx_monitor`
+  loss, lr и пик памяти GPU на момент завершения эпохи. Если версия монитора поддерживает val loss и NSE, отправляются и они.
 * Остановить можно кнопкой **Stop**: последнее состояние сохранится, GPU освободятся, а следующий **Run All** продолжит.
 """)
 code(r"""

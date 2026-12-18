@@ -185,7 +185,7 @@ uv run python scripts/finetune.py --smoke          # 2 эпохи на наст�
 bash scripts/smoke_all.sh                          # вся цепочка + ноутбуки + pytest (~1,5 мин)
 ```
 
-В ноутбуках по умолчанию `SMOKE_TEST = True`, поэтому случайный «Run All» не запустит многочасовое обучение.
+В локальных ноутбуках из `notebooks/` по умолчанию `SMOKE_TEST = True`. В `standalone/lstm_transfer_all_in_one.ipynb` команда «Run All» запускает полное обучение на DGX.
 Полные запуски выполняются на кластере.
 
 ### Pretraining (02_pretrain / `scripts/pretrain.py`)

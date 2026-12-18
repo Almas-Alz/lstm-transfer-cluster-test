@@ -197,6 +197,7 @@ def fit(model, optimizer, train_ds: StreamflowDataset, val_ds: StreamflowDataset
         st["rows"].append({"epoch": ep + 1, "train_loss": tr, "val_loss": va, "val_nse_median": val_nse,
                            "improved": bool(improved), "best_val": st["best_val"], "steps": n,
                            "samples_per_sec": samples / max(train_sec, 1e-9), "epoch_seconds": sec,
+                           "gpu_mb": torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else None,
                            "lr": optimizer.param_groups[0]["lr"], "global_step": st["global_step"],
                            "time": datetime.now().isoformat(timespec="seconds")})
         log.info("  epoch %2d | train %.4e | val %.4e%s | val NSE med %.3f | %.0fs, %.0f samples/s",

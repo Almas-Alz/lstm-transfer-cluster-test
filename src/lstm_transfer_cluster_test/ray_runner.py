@@ -24,6 +24,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import socket
@@ -40,7 +41,7 @@ DEFAULT_ADDRESS = "ray://dgx-ray-pytorch-head-svc.dgx-ray-test.svc:10001"
 RAY_VERSION = "2.46.0"
 DEFAULT_SHARED_DATA = "/shared/datasets/lstm_transfer"
 PREPARED_NAME = f"caravan5_filterseq{C.FILTER_SEQ_LEN}_h{C.FILTER_HORIZON}"   # = prepare.default_prepared_dir
-HISTORY_KEYS = ("epoch", "train_loss", "val_loss", "val_nse_median", "best_val", "epoch_seconds")
+HISTORY_KEYS = ("epoch", "train_loss", "val_loss", "val_nse_median", "best_val", "epoch_seconds", "lr", "gpu_mb")
 WORKER_PACKAGES = {"numpy": "numpy", "pandas": "pandas>=2.2", "pyarrow": "pyarrow>=17", "sklearn": "scikit-learn",
                    "tqdm": "tqdm", "yaml": "pyyaml", "psutil": "psutil"}
 
@@ -399,16 +400,22 @@ def _fmt_progress(n, p) -> str:
         r = p.get(kind)
         if r and r.get("epoch"):
             nse = r.get("val_nse_median")
-            parts.append(f"{kind} ep {r['epoch']}: val {r.get('val_loss', float('nan')):.4f}"
+            parts.append(f"{kind} ep {r['epoch']}: train {r['train_loss']:.4f}, val {r.get('val_loss', float('nan')):.4f}"
                          + (f", NSE {nse:.3f}" if isinstance(nse, (int, float)) else ""))
     if p.get("gpu_mb"):
-        parts.append(f"GPU peak {p['gpu_mb']} MB")
+        parts.append(f"GPU peak {p['gpu_mb']:.1f} MiB")
     parts.append(f"{p.get('elapsed', 0) / 60:.0f} min")
     return " | ".join(parts)
 
 
-def _epochs(p) -> tuple:
-    return tuple((p.get(k) or {}).get("epoch") or 0 for k in ("pretrain", "finetune"))
+def _new_epochs(progress, seen):
+    """Yield each completed epoch once, even if several finished between polls."""
+    for stage in ("pretrain", "finetune"):
+        for row in progress.get(stage + "_rows", []):
+            if row["epoch"] > seen.get(stage, 0):
+                seen[stage] = row["epoch"]
+                yield {"phase": stage, "host": progress["host"], "elapsed": progress["elapsed"],
+                       stage: row, "gpu_mb": row.get("gpu_mb") if row.get("gpu_mb") is not None else progress.get("gpu_mb")}
 
 
 class TrackMonitor:
@@ -423,7 +430,7 @@ class TrackMonitor:
         self.track, self.log, self.model = track, log, model
         self.open = {}            # (n, stage) -> (context manager, run)
         self.logged = {}          # (n, stage) -> last logged epoch
-        self.extra_ok = True      # False after a TypeError: then only loss (+ gpu_mb) is sent
+        self.extra_ok = True      # Fall back to documented loss, lr and gpu_mb
         self.broken = False
 
     def _fail(self, e):
@@ -457,18 +464,18 @@ class TrackMonitor:
                     self.open[key] = (cm, cm.__enter__())
                 run = self.open[key][1]
                 for r in new:
-                    kw = {"loss": r.get("train_loss")}
-                    if progress.get("gpu_mb"):
-                        kw["gpu_mb"] = progress["gpu_mb"]
+                    kw = {"loss": r.get("train_loss"), "lr": r.get("lr"),
+                          "gpu_mb": r.get("gpu_mb") if r.get("gpu_mb") is not None else progress.get("gpu_mb")}
+                    kw = {k: v for k, v in kw.items() if isinstance(v, (int, float)) and math.isfinite(v)}
                     full = {**kw, "val_loss": r.get("val_loss"), "val_nse": r.get("val_nse_median")}
-                    full = {k: v for k, v in full.items() if isinstance(v, (int, float))}
+                    full = {k: v for k, v in full.items() if isinstance(v, (int, float)) and math.isfinite(v)}
                     if self.extra_ok:
                         try:
                             run.log(r["epoch"], **full)
                         except TypeError:
                             self.extra_ok = False
                     if not self.extra_ok:
-                        run.log(r["epoch"], **{k: v for k, v in kw.items() if isinstance(v, (int, float))})
+                        run.log(r["epoch"], **kw)
                     self.logged[key] = r["epoch"]
         except Exception as e:
             self._fail(e)
@@ -540,7 +547,7 @@ def launch(n_list, *, results_dir, smoke=False, seed=42, shared_dir=DEFAULT_SHAR
         ref = actor.run.remote(shared_dir, archive_refs, archive_sha, restore, tuple(stages))
         now = time.time()
         active[n] = {"actor": actor, "ref": ref, "node": actor.node.remote(), "backup": now, "progress": now,
-                     "shown": False, "epochs": (0, 0)}
+                     "shown": False, "epochs": {}}
         log(f"N={n}: submitted{' (resuming from backup)' if restore else ''} - waiting for a free GPU ...")
 
     def _cleanup(actor):
@@ -554,9 +561,8 @@ def launch(n_list, *, results_dir, smoke=False, seed=42, shared_dir=DEFAULT_SHAR
         p = snap["progress"]
         if monitor is not None:
             monitor.update(n, p)
-        if _epochs(p) != a["epochs"]:
-            a["epochs"] = _epochs(p)
-            log(_fmt_progress(n, p))
+        for epoch in _new_epochs(p, a["epochs"]):
+            log(_fmt_progress(n, epoch))
         return snap
 
     try:
@@ -564,7 +570,7 @@ def launch(n_list, *, results_dir, smoke=False, seed=42, shared_dir=DEFAULT_SHAR
             while queue and len(active) < max_parallel:
                 start(queue.pop(0))
             refs = [a["ref"] for a in active.values()]
-            done, _ = ray.wait(refs, num_returns=1, timeout=poll)
+            done, _ = ray.wait(refs, num_returns=1, timeout=min(poll, progress_every))
             for n, a in list(active.items()):
                 if not a["shown"]:
                     ready, _ = ray.wait([a["node"]], timeout=0)

@@ -113,6 +113,8 @@ class _FakeTrack:
                     raise RuntimeError("monitor server down")
                 if fake.strict and extra:
                     raise TypeError(f"unexpected {sorted(extra)}")
+                if lr is not None:
+                    extra["lr"] = lr
                 fake.events.append(("log", name, step, {"loss": loss, "gpu_mb": gpu_mb, **extra}))
 
         class CM:
@@ -160,3 +162,24 @@ def test_track_monitor_fallbacks():
     m.update(5, {"pretrain_rows": _rows(1)})                                 # must not raise
     m.update(5, {"pretrain_rows": _rows(1, 2)})
     assert m.broken and len(msgs) == 1 and "switched off" in msgs[0]
+
+
+def test_multiple_epochs_between_polls():
+    rows = _rows(1, 2)
+    for row, peak in zip(rows, (310, 320)):
+        row.update(lr=1e-4, gpu_mb=peak)
+    progress = dict(host="worker", elapsed=15, pretrain_rows=rows, finetune_rows=_rows(1), gpu_mb=350)
+    seen = {}
+    lines = [RR._fmt_progress(100, event) for event in RR._new_epochs(progress, seen)]
+    assert len(lines) == 3 and "310.0 MiB" in lines[0] and "320.0 MiB" in lines[1]
+    assert "finetune ep 1" in lines[2]
+    assert not list(RR._new_epochs(progress, seen))
+
+    track = _FakeTrack(strict=True)
+    monitor = RR.TrackMonitor(track)
+    monitor.update(100, progress)
+    monitor.update(100, progress)
+    monitor.finish_all()
+    logs = [e[3] for e in track.events if e[0] == "log"]
+    assert [r["gpu_mb"] for r in logs] == [310, 320, 350]
+    assert logs[0]["lr"] == logs[1]["lr"] == 1e-4
