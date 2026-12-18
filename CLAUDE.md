@@ -31,6 +31,8 @@ Colab basin list was built, and with it N=300/seed 42 reproduces the Colab log e
 - `src/lstm_transfer_cluster_test/` — shared code (settings, constants, prepare, data, uba, dataset,
   scaling, model, losses, metrics, training, runs, pipelines, compare, plotting, resources).
 - `src/lab_telemetry/` — lab-wide telemetry, stdlib only, must NOT import from this project.
+- `standalone/lstm_transfer_all_in_one.ipynb` — GENERATED from src by `scripts/build_standalone_notebook.py`
+  (whole code base as %%writefile cells, for JupyterLab without git/uv). Rebuild it after every code change.
 - `notebooks/01..04_*.ipynb` — main interface (config cell tagged `parameters`, `SMOKE_TEST=True` by default).
 - `scripts/` — thin CLI wrappers (`prepare.py`, `pretrain.py`, `finetune.py`), `pack_for_cluster.sh` (data archive) + `fetch_data_release.sh`
   (cluster: download it from the GitHub release data-v1),

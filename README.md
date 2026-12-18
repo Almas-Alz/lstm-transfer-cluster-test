@@ -30,6 +30,11 @@
 
 ## Структура
 
+> **Самый простой путь на сервер:** [standalone/lstm_transfer_all_in_one.ipynb](standalone/lstm_transfer_all_in_one.ipynb)
+> весь код в одном ноутбуке. Загрузите его и `cluster_data.tar` в JupyterLab и выполните «Run All»
+> (см. [standalone/README.md](standalone/README.md)).
+
+
 ```
 config/settings.example.yaml   шаблон настроек (копия settings.yaml — не в git)
 src/lstm_transfer_cluster_test/ общий пакет: settings, constants, prepare, data, uba, dataset, scaling,
