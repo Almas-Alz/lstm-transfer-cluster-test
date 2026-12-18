@@ -40,7 +40,8 @@ notebooks/02_pretrain          pretraining на N бассейнах
 notebooks/03_finetune          fine-tuning на UBA-KZ
 notebooks/04_compare           сравнение по N (и seed)
 notebooks/reference/           эталонные Colab-ноутбуки (не менять)
-scripts/                       CLI: prepare.py, pretrain.py, finetune.py; sync_to_cluster.sh; smoke_all.sh;
+scripts/                       CLI: prepare.py, pretrain.py, finetune.py; pack_for_cluster.sh / sync_to_cluster.sh;
+                               smoke_all.sh;
                                slurm_pretrain.sbatch (пример)
 monitoring/                    Prometheus + Pushgateway + Grafana (docker-compose) и дашборд
 tests/                         pytest (синтетические данные — только в tests/fixtures)
@@ -140,13 +141,21 @@ uv run python scripts/prepare.py          # или notebooks/01_prepare_data.ipy
 * коэффициент стока.
 
 ### Перенос на кластер
-Нужны только подготовленный набор и CSV UBA (≈ 215 МБ), сырые CSV не нужны:
+Нужны только подготовленный набор и CSV UBA (≈ 215 МБ); сырые CSV Caravan не нужны.
 
+**Через JupyterHub (без SSH)** — основной вариант:
 ```bash
-bash scripts/sync_to_cluster.sh user@cluster:/path/to/data            # rsync, докачка, --dry-run
+bash scripts/pack_for_cluster.sh          # локально: ./cluster_data.tar (+ контрольные суммы)
 ```
+1. В JupyterLab откройте браузер файлов, нажмите **Upload** (стрелка вверх) и выберите `cluster_data.tar`.
+   Файл попадёт в домашний каталог.
+2. В терминале JupyterHub выполните:
+   ```bash
+   mkdir -p ~/data && tar -xf ~/cluster_data.tar -C ~/data && (cd ~/data && sha256sum -c SHA256SUMS) && rm ~/cluster_data.tar
+   ```
+3. В `config/settings.yaml` на кластере укажите `paths.data_root: ~/data`.
 
-На кластере в `settings.yaml` указывается `paths.data_root: /path/to/data`.
+**Если есть SSH-доступ**: `bash scripts/sync_to_cluster.sh user@cluster:/path/to/data` (rsync с докачкой, `--dry-run`).
 
 ## Локальное использование
 
@@ -227,14 +236,16 @@ bash scripts/smoke_all.sh                          # вся цепочка + н�
 1. **Окружение** — один раз, в терминале JupyterHub:
    ```bash
    curl -LsSf https://astral.sh/uv/install.sh | sh      # uv в ~/.local/bin, если его нет
-   git clone <repo> lstm-transfer && cd lstm-transfer
+   git clone https://github.com/Almas-Alz/lstm-transfer-cluster-test.git lstm-transfer && cd lstm-transfer
+   # приватный репозиторий: нужен personal access token; без доступа к GitHub —
+   # `git archive -o code.zip HEAD` локально, Upload, `unzip code.zip -d lstm-transfer`
    uv sync
    uv run python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
    uv run python -m ipykernel install --user --name lstm-transfer --display-name "Python (lstm-transfer)"
    ```
    После этого в JupyterLab появится ядро **Python (lstm-transfer)**; в ноутбуках выбирайте его.
-2. **Данные**: `bash scripts/sync_to_cluster.sh user@cluster:/path/to/data` с локальной машины
-   (или `prepare` прямо на кластере, если там есть сырые CSV).
+2. **Данные**: `bash scripts/pack_for_cluster.sh` локально, загрузка `cluster_data.tar` через Upload в JupyterLab,
+   распаковка в `~/data` (см. [Перенос на кластер](#перенос-на-кластер)).
 3. **Настройки**: `cp config/settings.example.yaml config/settings.yaml`. Поменять:
    * `paths.data_root` — каталог данных на кластере;
    * `paths.runs_root` — лучше на постоянном диске, не в /tmp;

@@ -18,3 +18,4 @@ config/settings.yaml
 *.egg-info/
 dist/
 build/
+cluster_data.tar
