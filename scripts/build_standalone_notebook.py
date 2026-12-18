@@ -45,16 +45,17 @@ md(r"""
   * Разные N идут параллельно, до `MAX_PARALLEL` штук.
   * Код уходит на воркеры автоматически.
   * Данные воркеры читают из `/shared/datasets/lstm_transfer`, если администратор их туда опубликовал. Иначе архив `cluster_data.tar` один раз передаётся через Ray.
-  * Результаты копируются обратно в `RESULTS_ROOT`: по умолчанию `/research/spark-04/lstm_runs`.
+  * Результаты копируются обратно в `RESULTS_ROOT`: по умолчанию `/research/spark-01/lstm_runs`.
+  * Ход обучения каждого N виден в «Статистике JupyterLab» (`dgx_monitor`): loss, val NSE и пик памяти GPU по эпохам.
 * **`"local"`** — GPU есть у самого ядра (обычный JupyterLab или рабочая станция): всё считается прямо здесь.
 
 **Как запустить на DGX**
 1. Загрузите в одну папку JupyterLab **этот ноутбук** и **`cluster_data.tar`** (кнопка **Upload**).
    * Архив не нужен, если данные уже лежат в `/shared/datasets/lstm_transfer`.
    * Вместо архива можно указать `GITHUB_TOKEN`: ноутбук скачает данные сам.
-2. Ядро **Python 3.12** (как на кластере).
-3. **Run All**. Первый прогон — с `SMOKE_TEST = True` (несколько минут): проверка всей цепочки.
-   * Если ноутбук поставил `ray[client]==2.46.0` и попросил перезапустить ядро: **Kernel → Restart**, затем снова **Run All**.
+2. Штатное ядро **Python 3 (ipykernel)**, Python 3.12. Ray Client 2.46.0, pandas, matplotlib и pyyaml в нём
+   уже установлены, ставить ничего не нужно. torch в ноутбуке нужен только для режима `local`.
+3. **Run → Run All Cells**. Первый прогон — с `SMOKE_TEST = True` (несколько минут): проверка всей цепочки.
 4. Настоящий запуск: `SMOKE_TEST = False`, затем **Run All**.
 
 **Важно для режима Ray**
@@ -65,7 +66,8 @@ md(r"""
 * **Если всё же оборвалось** (умерло ядро, нажали Stop, перезапустился под): снова **Run All**.
   * Готовые N пропускаются.
   * Незавершённые продолжаются с последней сохранённой эпохи, на любом свободном GPU.
-* **GPU освобождаются**, как только N досчитано, и при остановке ячейки.
+* **GPU освобождаются**, как только N досчитано, и при остановке ячейки. В конце ноутбук закрывает клиент (`ray.shutdown()`).
+* **Повторный Run All в том же ядре** сначала закрывает прежнее подключение к Ray (так советует памятка DGX).
 """)
 
 code(r"""
@@ -80,7 +82,7 @@ RUN_FINETUNE = True
 SKIP_FINISHED = True               # не повторять N, для которых уже есть завершённый запуск
 
 # --- где что лежит
-RESULTS_ROOT = "auto"              # папки запусков (модели, метрики, логи). auto: /research/spark-04/lstm_runs,
+RESULTS_ROOT = "auto"              # папки запусков (модели, метрики, логи). auto: /research/spark-01/lstm_runs,
                                    # если этот диск смонтирован и доступен на запись, иначе ~/lstm_runs
 DATA_ARCHIVE = "cluster_data.tar"  # архив с данными рядом с ноутбуком (или полный путь)
 GITHUB_TOKEN = ""                  # если архива нет: токен (Contents: Read-only) для скачивания релиза data-v1
@@ -91,6 +93,8 @@ RAY_ADDRESS = "ray://dgx-ray-pytorch-head-svc.dgx-ray-test.svc:10001"
 SHARED_DATA_DIR = "/shared/datasets/lstm_transfer"  # данные, опубликованные администратором (видны воркерам)
 MAX_PARALLEL = 4                   # сколько N учить одновременно (по 1 GPU; в кластере 6 GPU, он общий)
 BACKUP_EVERY_SEC = 180             # как часто копировать промежуточное состояние в RESULTS_ROOT
+PROGRESS_EVERY_SEC = 30            # как часто спрашивать воркеры о ходе обучения (вывод + статистика JupyterLab)
+DGX_MONITOR = True                 # показывать запуски в «Статистике JupyterLab» (dgx_monitor.track), если он есть
 RAY_NUM_CPUS = "auto"              # CPU на одно N; auto: сколько есть у GPU-воркеров, но не больше 4
 WORKER_PIP = "auto"                # auto: доставить на воркеры недостающие библиотеки (pip) | []: не ставить
 
@@ -137,22 +141,19 @@ if missing:
 if EXECUTION == "ray":
     if sys.version_info[:2] != (3, 12):
         print(f"!! Python {sys.version.split()[0]}: на кластере Python 3.12, Ray Client требует ту же версию. "
-              "Выберите ядро Python 3.12.")
-    try:
-        import ray
-        have = ray.__version__
-    except ImportError:
-        have = None
-    if have != RAY_VERSION:
+              "Выберите ядро Python 3 (ipykernel) с Python 3.12.")
+    if importlib.util.find_spec("ray") is None:          # not the DGX image: install the cluster's version
         pip_install(f"ray[client]=={RAY_VERSION}")
-        if have is not None:
-            raise RuntimeError(f"Был загружен ray {have}, установлен {RAY_VERSION}: перезапустите ядро "
-                               "(Kernel -> Restart) и снова Run All")
         try:
             import ray
         except ImportError as e:
             raise RuntimeError("ray установлен: перезапустите ядро (Kernel -> Restart) и снова Run All") from e
-    print(f"python {sys.version.split()[0]} | ray {ray.__version__}")
+    import ray
+    if ray.__version__ != RAY_VERSION:   # DGX guide: never upgrade Ray independently of the cluster
+        raise RuntimeError(f"В ядре ray {ray.__version__}, на кластере {RAY_VERSION}. Проверьте ядро и путь "
+                           "(%pip show ray: пакеты из ~/.local могут перекрывать базовые); Ray не обновляйте сами - "
+                           "при необходимости обратитесь к администратору")
+    print(f"python {sys.version.split()[0]} | ray {ray.__version__} | pandas {importlib.import_module('pandas').__version__}")
 else:
     if importlib.util.find_spec("torch") is None:
         print("torch not found -> installing torch (CUDA 12.8 wheels, ~3 GB)")
@@ -223,7 +224,7 @@ def _writable_dir(p):
 
 
 if RESULTS_ROOT == "auto":
-    research = Path("/research/spark-04")
+    research = Path("/research/spark-01")
     runs_root = research / "lstm_runs" if research.is_mount() and _writable_dir(research / "lstm_runs") \
         else Path("~/lstm_runs").expanduser()
 else:
@@ -237,17 +238,20 @@ import json
 from lstm_transfer_cluster_test import ray_runner as RR
 
 if EXECUTION == "ray":
-    RR.connect(RAY_ADDRESS, code_dirs=CODE_DIRS)
+    RR.connect(RAY_ADDRESS, code_dirs=CODE_DIRS)      # stops here with an error if the cluster is not reachable
     import pandas as pd
     nodes = RR.cluster_overview()
     display(pd.DataFrame(nodes))
-    print("GPU всего:", sum(n["GPU"] for n in nodes), "| свободно сейчас:", ray.available_resources().get("GPU", 0))
-    print("проверка GPU-воркера (ждёт свободный GPU) ...")
-    worker = RR.probe(SHARED_DATA_DIR)
+    for key, v in RR.resources().items():
+        print(key, "всего", v["total"], "свободно", v["free"])
+    print("проверка воркера: библиотеки, данные, диск; CUDA - если сейчас есть свободный GPU ...")
+    worker = RR.probe(SHARED_DATA_DIR, gpu="auto", timeout=180)
     print(json.dumps({k: v for k, v in worker.items() if k != "shared_datasets_listing"}, indent=1))
-    if not worker.get("cuda_test"):
+    if worker["gpu_checked"] and not worker.get("cuda_test"):
         raise RuntimeError(f"CUDA на воркере {worker.get('host')} не работает: {worker.get('cuda_error')} - "
                            "сообщите администратору (имя воркера и время)")
+    if not worker["gpu_checked"]:
+        print("!! свободных GPU сейчас нет: CUDA проверится при старте обучения, N подождут в очереди Ray")
     worker_pip = RR.missing_worker_packages(worker) if WORKER_PIP == "auto" else list(WORKER_PIP)
     print("на воркеры будет доставлено через pip:", worker_pip or "ничего")
     print("/shared/datasets:", worker.get("shared_datasets_listing"))
@@ -336,7 +340,8 @@ Fine-tuning:
 * Для сравнения считается и zero-shot: pretrain-модель без дообучения.
 
 **Режим Ray.**
-* Ячейка печатает, на каком воркере идёт каждое N, и каждые `BACKUP_EVERY_SEC` секунд — эпоху, val loss и val NSE.
+* Ячейка печатает, на каком воркере идёт каждое N, и после каждой эпохи — val loss, val NSE и пик памяти GPU
+  (воркеры опрашиваются каждые `PROGRESS_EVERY_SEC` секунд). Те же числа уходят в «Статистику JupyterLab».
 * Остановить можно кнопкой **Stop**: последнее состояние сохранится, GPU освободятся, а следующий **Run All** продолжит.
 """)
 code(r"""
@@ -353,9 +358,18 @@ if EXECUTION == "ray" and stages:
             f.write(line + "\n")
 
     log(f"launch: N={n_list} smoke={SMOKE_TEST} seed={SEED} stages={stages} -> {runs_root}")
+    monitor = None
+    if DGX_MONITOR:
+        try:
+            from dgx_monitor import track            # lab statistics in JupyterLab (standalone/reference/Monitoring.md)
+            monitor = RR.TrackMonitor(track, log=log)
+            log("dgx_monitor: runs appear in the JupyterLab statistics as 'LSTMStreamflow pretrain/finetune UBA N=...'")
+        except ImportError:
+            log("dgx_monitor is not installed in this kernel: no JupyterLab statistics (training is not affected)")
     ray_results = RR.launch(n_list, results_dir=runs_root, smoke=SMOKE_TEST, seed=SEED,
                             shared_dir=SHARED_DATA_DIR, archive=archive_for_workers,
                             max_parallel=MAX_PARALLEL, backup_every=BACKUP_EVERY_SEC,
+                            progress_every=PROGRESS_EVERY_SEC, monitor=monitor,
                             compute=compute, telemetry=telemetry, pip=worker_pip, num_cpus=RAY_NUM_CPUS,
                             skip_finished=SKIP_FINISHED, stages=stages, log=log)
     failed = {n: r["error"] for n, r in ray_results.items() if "error" in r}

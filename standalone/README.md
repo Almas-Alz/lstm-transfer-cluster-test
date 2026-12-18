@@ -11,7 +11,7 @@
 | где считается | GPU-воркеры кластера DGX Spark (GB10), по одному GPU на каждое N, разные N параллельно | GPU самого ядра JupyterLab |
 | что нужно ядру | Python 3.12 и `ray[client]==2.46.0` (ноутбук ставит сам); torch не нужен | torch с CUDA (ноутбук ставит cu128, если torch нет) |
 | данные | воркеры читают `/shared/datasets/lstm_transfer`; если его нет — архив один раз уходит через Ray | архив распаковывается в `DATA_ROOT` |
-| результаты | копируются в `RESULTS_ROOT` (по умолчанию `/research/spark-04/lstm_runs`) | пишутся в `RESULTS_ROOT` |
+| результаты | копируются в `RESULTS_ROOT` (по умолчанию `/research/spark-01/lstm_runs`) | пишутся в `RESULTS_ROOT` |
 
 ## Кластер DGX Spark (режим `ray`)
 

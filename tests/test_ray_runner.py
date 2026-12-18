@@ -96,3 +96,67 @@ def test_ntrainer_reports_missing_data(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError, match="no data on the worker"):
         t.run(shared_dir=str(tmp_path / "nothing"))
     assert t.phase == "failed" and "FileNotFoundError" in t.error
+
+
+class _FakeTrack:
+    """Stands in for dgx_monitor.track: records every call."""
+
+    def __init__(self, strict=False, explode=False):
+        self.events, self.strict, self.explode = [], strict, explode
+
+    def __call__(self, name, kind="train"):
+        fake = self
+
+        class Run:
+            def log(self, step, loss=None, lr=None, gpu_mb=None, **extra):
+                if fake.explode:
+                    raise RuntimeError("monitor server down")
+                if fake.strict and extra:
+                    raise TypeError(f"unexpected {sorted(extra)}")
+                fake.events.append(("log", name, step, {"loss": loss, "gpu_mb": gpu_mb, **extra}))
+
+        class CM:
+            def __enter__(self):
+                fake.events.append(("open", name, kind))
+                return Run()
+
+            def __exit__(self, et, ev, tb):
+                fake.events.append(("close", name, et.__name__ if et else None))
+                return False
+
+        return CM()
+
+
+def _rows(*eps):
+    return [{"epoch": e, "train_loss": 1.0 / e, "val_loss": 2.0 / e, "val_nse_median": 0.1 * e} for e in eps]
+
+
+def test_track_monitor_stages_and_dedup():
+    t = _FakeTrack()
+    m = RR.TrackMonitor(t, log=lambda *_: None)
+    m.update(100, {"pretrain_rows": _rows(1), "gpu_mb": 300})
+    m.update(100, {"pretrain_rows": _rows(1, 2, 3), "gpu_mb": 310})          # epochs 2, 3 only once
+    m.update(100, {"pretrain_rows": _rows(1, 2, 3), "finetune_rows": _rows(1)})
+    m.finish(100)
+    names = [e[1] for e in t.events if e[0] == "open"]
+    assert names == ["LSTMStreamflow pretrain N=100", "LSTMStreamflow finetune UBA N=100"]
+    assert [e[2] for e in t.events if e[0] == "log" and "pretrain" in e[1]] == [1, 2, 3]
+    first = next(e for e in t.events if e[0] == "log")
+    assert first[3] == {"loss": 1.0, "gpu_mb": 300, "val_loss": 2.0, "val_nse": 0.1}
+    assert [e for e in t.events if e[0] == "close"] == [("close", "LSTMStreamflow pretrain N=100", None),
+                                                        ("close", "LSTMStreamflow finetune UBA N=100", None)]
+
+
+def test_track_monitor_fallbacks():
+    t = _FakeTrack(strict=True)                                              # only loss/lr/gpu_mb accepted
+    m = RR.TrackMonitor(t, log=lambda *_: None)
+    m.update(5, {"pretrain_rows": _rows(1, 2)})
+    m.finish_all(KeyboardInterrupt())
+    assert [e[3] for e in t.events if e[0] == "log"] == [{"loss": 1.0, "gpu_mb": None}, {"loss": 0.5, "gpu_mb": None}]
+    assert t.events[-1] == ("close", "LSTMStreamflow pretrain N=5", "KeyboardInterrupt")
+
+    msgs = []
+    m = RR.TrackMonitor(_FakeTrack(explode=True), log=msgs.append)
+    m.update(5, {"pretrain_rows": _rows(1)})                                 # must not raise
+    m.update(5, {"pretrain_rows": _rows(1, 2)})
+    assert m.broken and len(msgs) == 1 and "switched off" in msgs[0]
