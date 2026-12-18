@@ -316,3 +316,275 @@ def run_pretrain(cfg: C.PretrainConfig, settings: Settings | None = None, resume
         train_pretrain(sess)
     evaluate_pretrain(sess)
     return sess
+
+
+# =========================================================================== fine-tuning
+from . import uba as U  # noqa: E402
+from .runs import finetune_parent, list_runs  # noqa: E402
+
+
+def find_pretrain_runs(settings: Settings, smoke: bool, n_basins=None, seed=None,
+                       exp_name=C.EXP_NAME, variant=C.VARIANT, statuses=("finished",)) -> list[Path]:
+    """Finished pretrain runs (newest first), optionally filtered by N and seed."""
+    base = settings.runs_root / ("smoke" if smoke else "") / "pretrain" / exp_name / variant
+    pattern = f"{'n' + str(n_basins) if n_basins else 'n*'}/{'seed' + str(seed) if seed is not None else 'seed*'}/seq*"
+    runs = list_runs(base, pattern, statuses=statuses, require=REFERENCE_ARTIFACTS)
+    return sorted(runs, key=lambda p: p.name, reverse=True)
+
+
+@dataclass
+class FinetuneSession:
+    cfg: C.FinetuneConfig
+    settings: Settings
+    pre_run_dir: Path
+    pre_cfg: dict
+    fs_cfg: dict
+    pre_payload: dict
+    scalers: tuple
+    pre_ranges: dict | None
+    run_dir: Path
+    device: torch.device
+    run_id: str
+    basin_id: str
+    report: U.UbaReport | None = None
+    files: dict = field(default_factory=dict)
+    frames: dict = field(default_factory=dict)
+    basin_std: dict | None = None
+    datasets: dict = field(default_factory=dict)
+    model: torch.nn.Module | None = None
+    optimizer: torch.optim.Optimizer | None = None
+    hist: dict | None = None
+    zero_shot: dict | None = None
+    results: dict | None = None
+    predictions: pd.DataFrame | None = None
+
+    @property
+    def run_rel(self) -> str:
+        return rel_to(self.run_dir, self.settings.runs_root)
+
+    @property
+    def n_pretrain_basins(self) -> int:
+        return int(self.pre_payload.get("n_basins", len(self.pre_payload.get("pretrain_basins", []))))
+
+
+def start_finetune(cfg: C.FinetuneConfig, settings: Settings | None = None, pretrained_run="latest",
+                   n_basins=None, pretrain_seed=None, resume=False) -> FinetuneSession:
+    """Load the pretrain-run artifacts (weights come later, strict=True) and create the FT run dir.
+    ``pretrained_run``: "latest" (newest finished run, optionally for ``n_basins``/``pretrain_seed``) or a path."""
+    settings = settings or load_settings()
+    if cfg.amp is None:
+        cfg.amp = settings.amp
+    if pretrained_run in (None, "latest"):
+        runs = find_pretrain_runs(settings, cfg.smoke, n_basins, pretrain_seed)
+        if not runs:
+            raise FileNotFoundError(f"no finished pretrain run (smoke={cfg.smoke}, N={n_basins}, seed={pretrain_seed}) "
+                                    f"under {settings.runs_root}. Run 02_pretrain first or give PRETRAINED_RUN.")
+        pre = runs[0]
+    else:
+        pre = resolve_run(pretrained_run, settings.runs_root)
+    miss = [f for f in REFERENCE_ARTIFACTS if not (pre / f).exists()]
+    if miss:
+        raise FileNotFoundError(f"Missing in pretrain run {pre}: {miss}")
+    pre_cfg = load_json(pre / "config.json")
+    fs_cfg = load_json(pre / "feature_static_config.json")
+    payload = load_json(pre / "basin_payload.json")
+    with open(pre / "scalers.pkl", "rb") as f:
+        scalers = pickle.load(f)                     # (sX, sS, sY) of the PRETRAIN run - never refit on UBA
+    ranges = load_json(pre / "data_ranges.json") if (pre / "data_ranges.json").exists() else None
+
+    n_pre = int(payload.get("n_basins", len(payload.get("pretrain_basins", []))))
+    parent = finetune_parent(settings.runs_root, cfg.smoke, cfg.ft_exp_name, cfg.ft_variant, n_pre, cfg.seed)
+    prefix = f"seq{fs_cfg['seq_len']}_hid{pre_cfg['hidden']}_"
+    if resume is True:
+        run_dir = find_resumable(parent, prefix)
+        if run_dir is None:
+            raise FileNotFoundError(f"RESUME=True, but no unfinished fine-tuning run in {parent}")
+    elif resume:
+        run_dir = resolve_run(resume, settings.runs_root)
+    else:
+        run_dir = parent / f"{prefix}{timestamp()}"
+        run_dir.mkdir(parents=True, exist_ok=False)
+    setup_logging(run_dir)
+    info = load_json(run_dir / "run_info.json") if (run_dir / "run_info.json").exists() else {}
+    run_id = info.get("run_id") or f"{settings.telemetry.get('project', 'lstm')}-ft-n{n_pre}-s{cfg.seed}-{run_dir.name.split('_', 2)[-1]}"
+    save_json({"run_id": run_id, "run_dir": str(run_dir), "stage": "finetune",
+               "pretrained_run_dir": rel_to(pre, settings.runs_root)}, run_dir / "run_info.json")
+    save_json(cfg.to_dict(), run_dir / "run_config.json")
+    write_status(run_dir, "running", stage="start")
+    device = resolve_device(settings.device)
+    basin_id = settings.uba_basin_id or cfg.basin_id
+    log.info("FT RUN: %s", run_dir)
+    log.info("pretrained run: %s (N=%d, seed %s)", rel_to(pre, settings.runs_root), n_pre, payload.get("seed"))
+    log.info("features expected by model: %s", fs_cfg["features"])
+    log.info("statics expected by model : %s", fs_cfg["static"])
+    log.info("SEQ_LEN=%s  HORIZON=%s  INPUT_SIZE=%s", fs_cfg["seq_len"], fs_cfg["horizon"], fs_cfg["input_size"])
+    if cfg.smoke:
+        log.info("SMOKE_TEST: %d epochs on the real UBA data - only checks the pipeline", cfg.epochs)
+    return FinetuneSession(cfg=cfg, settings=settings, pre_run_dir=pre, pre_cfg=pre_cfg, fs_cfg=fs_cfg,
+                           pre_payload=payload, scalers=scalers, pre_ranges=ranges, run_dir=run_dir, device=device,
+                           run_id=run_id, basin_id=basin_id)
+
+
+def load_uba(sess: FinetuneSession, raise_on_error: bool = True) -> U.UbaReport:
+    """Read and check the UBA CSVs, then build the split frames and basin_std (reference Cells 7-8)."""
+    cfg, fs = sess.cfg, sess.fs_cfg
+    dyn, attrs, files = U.load_uba_csvs(sess.settings.uba_dir, sess.settings.uba_column_map)
+    sess.files = files
+    rep = U.validate_uba(dyn, attrs, fs["features"], fs["static"], fs["target"], cfg.split, cfg.exclude_years,
+                         fs["seq_len"], fs["horizon"], batch=cfg.batch, pretrain_ranges=sess.pre_ranges, files=files)
+    sess.report = rep
+    save_json(rep.to_dict(), sess.run_dir / "uba_validation.json")
+    if rep.errors and raise_on_error:
+        write_status(sess.run_dir, "failed", stage="uba_validation", errors=rep.errors)
+        rep.raise_if_errors()
+    if rep.errors:
+        return rep
+    df = U.build_uba_frame(dyn, attrs, fs["features"], fs["static"], fs["target"], sess.basin_id, cfg.exclude_years)
+    log.info("gauge lat: %.4f   dynamic rows: %d   period: %s .. %s", rep.info["gauge_lat"], len(dyn),
+             rep.info["date_min"], rep.info["date_max"])
+    if cfg.exclude_years:
+        log.info("after dropping %s: %d rows", list(cfg.exclude_years), len(df))
+    df = U.assign_split(df, cfg.split)
+    keep = ["basin_id", "date", "split"] + fs["features"] + fs["static"] + [fs["target"]]
+    df = df[keep]
+    sess.frames = {nm: df[df["split"] == nm].copy() for nm in C.SPLITS}
+    f = sess.frames
+    log.info("rows  train=%d  val=%d  test=%d", len(f["train"]), len(f["val"]), len(f["test"]))
+    for nm in C.SPLITS:
+        log.info("%-5s years: %s", nm, sorted(int(y) for y in f[nm]["date"].dt.year.unique()))
+    sess.basin_std, _ = compute_basin_std(f["train"], fs["target"], eps=cfg.nse_eps, y_tr=fs["y_transform"])
+    log.info("basin_std[%s] = %s", sess.basin_id, sess.basin_std.get(sess.basin_id))
+    return rep
+
+
+def prepare_finetune(sess: FinetuneSession):
+    """Datasets with the PRETRAIN scalers, model with pretrained weights (strict=True), optional freezing."""
+    cfg, fs, pc = sess.cfg, sess.fs_cfg, sess.pre_cfg
+    sX, sS, sY = sess.scalers
+    for nm in C.SPLITS:
+        sess.datasets[nm] = StreamflowDataset(sess.frames[nm], fs["features"], fs["target"], fs["static"],
+                                              fs["seq_len"], fs["horizon"], sX, sS, sY, fs["y_transform"])
+    set_all_seeds(cfg.seed)
+    model = LSTMStreamflow(int(fs["input_size"]), int(pc["hidden"]), int(pc["num_layers"]), int(fs["horizon"]),
+                           float(pc["dropout"])).to(sess.device)
+    state = torch.load(sess.pre_run_dir / "model_state.pt", map_location=sess.device)
+    missing, unexpected = model.load_state_dict(state, strict=True)
+    log.info("loaded pretrained weights (missing=%d, unexpected=%d)", len(missing), len(unexpected))
+    if cfg.freeze_shared:
+        for p in model.lstm_shared.parameters():
+            p.requires_grad = False
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        log.info("lstm_shared frozen -> trainable params: %d", sum(p.numel() for p in trainable))
+    else:
+        trainable = list(model.parameters())
+        log.info("all layers trainable -> params: %d", sum(p.numel() for p in trainable))
+    sess.model = model
+    sess.optimizer = torch.optim.Adam(trainable, lr=cfg.lr)
+    tr = sess.datasets["train"]
+    log.info("  train windows %d | val windows %d | test windows %d | %d updates/epoch", len(tr),
+             len(sess.datasets["val"]), len(sess.datasets["test"]), max(1, len(tr) // cfg.batch))
+
+
+def _predict_frame(sess: FinetuneSession, model, ds) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    fs = sess.fs_cfg
+    pred, obs, _, didx = predict(model, ds, sess.device, batch=1024, sY=sess.scalers[2],
+                                 y_transform=fs["y_transform"], amp=sess.cfg.amp, desc="predict")
+    return pred, obs, didx
+
+
+def zero_shot(sess: FinetuneSession) -> dict:
+    """The pretrained model on UBA-test BEFORE fine-tuning (reference metrics per lead)."""
+    from .metrics import metrics_per_lead
+    pred, obs, didx = _predict_frame(sess, sess.model, sess.datasets["test"])
+    sess.zero_shot = {"metrics": metrics_per_lead(obs, pred, "stream_"), "pred": pred, "obs": obs, "didx": didx}
+    m = sess.zero_shot["metrics"]
+    log.info("zero-shot (pretrained, no FT) UBA test: NSE lead1 %.3f | NSE mean over leads %.3f",
+             m["stream_nse_lead1"], m["stream_nse_mean_over_leads"])
+    return m
+
+
+def train_finetune(sess: FinetuneSession, reporter=None, resume: bool = False) -> dict:
+    cfg, fs, pc, rd = sess.cfg, sess.fs_cfg, sess.pre_cfg, sess.run_dir
+    loss = NSEStarLoss(sess.datasets["train"].basin_ids, sess.basin_std, cfg.nse_eps)
+    write_status(rd, "running", stage="train")
+    hist = fit(sess.model, sess.optimizer, sess.datasets["train"], sess.datasets["val"], loss,
+               epochs=cfg.epochs, patience=cfg.patience, batch=cfg.batch, seed=cfg.seed, device=sess.device,
+               run_dir=rd, resume=resume, max_steps_per_epoch=cfg.max_steps_per_epoch,
+               max_val_steps=cfg.max_val_steps, amp=cfg.amp, num_workers=int(cfg.num_workers or 0),
+               reporter=reporter, y_inverse=make_inverse(sess.scalers[2], fs["y_transform"]),
+               extra_ckpt={"run_id": sess.run_id}, log_every=10)
+    sess.hist = hist
+    # ---- reference artifacts (Cell 11)
+    ft_cfg = dict(seq_len=fs["seq_len"], horizon=fs["horizon"], batch=cfg.batch, epochs=cfg.epochs,
+                  patience=cfg.patience, nse_eps=cfg.nse_eps, y_transform=fs["y_transform"])
+    torch.save(sess.model.state_dict(), rd / "model_state.pt")
+    with open(rd / "scalers.pkl", "wb") as f:
+        pickle.dump(sess.scalers, f)
+    save_json({**ft_cfg, "hidden": pc["hidden"], "num_layers": pc["num_layers"], "dropout": pc["dropout"],
+               "lr": cfg.lr, "freeze_shared": cfg.freeze_shared,
+               "pretrained_run_dir": rel_to(sess.pre_run_dir, sess.settings.runs_root),
+               "n_pretrain_basins": sess.n_pretrain_basins, "pretrain_seed": sess.pre_payload.get("seed"),
+               "seed": cfg.seed, "smoke": cfg.smoke, "amp": cfg.amp}, rd / "config.json")
+    save_json({"features": fs["features"], "static": fs["static"], "target": fs["target"],
+               "seq_len": fs["seq_len"], "horizon": fs["horizon"], "y_transform": fs["y_transform"],
+               "input_size": fs["input_size"]}, rd / "feature_static_config.json")
+    save_json({"eps": cfg.nse_eps, "basin_std": sess.basin_std}, rd / "basin_std.json")
+    save_json({"basin_id": sess.basin_id, "input_dir": str(sess.settings.uba_dir),
+               "dynamic_csv": sess.files.get("dynamic_csv"), "attributes_csv": sess.files.get("attributes_csv"),
+               "gauge_lat": sess.report.info.get("gauge_lat") if sess.report else None,
+               "split": {k: list(v) for k, v in cfg.split.items()}, "exclude_years": cfg.exclude_years},
+              rd / "basin_payload.json")
+    save_json({"history": hist, "n_basins": 1}, rd / "ft_history.json")
+    write_status(rd, "trained", stage="train", best_epoch=hist["best_epoch"], best_val=hist["best_val"])
+    log.info("saved fine-tuned model + scalers + configs -> %s", rd)
+    return hist
+
+
+def evaluate_finetune(sess: FinetuneSession) -> pd.DataFrame:
+    """UBA test: NSE/KGE/logNSE/FHV/FLV per lead for the fine-tuned model and zero-shot."""
+    from .metrics import metrics_per_lead, metrics_table
+    fs, rd = sess.fs_cfg, sess.run_dir
+    pred, obs, didx = _predict_frame(sess, sess.model, sess.datasets["test"])
+    ft = metrics_per_lead(obs, pred, "stream_")
+    ft["n_windows"] = int(len(didx))
+    if sess.zero_shot is None:
+        zero_shot(sess)
+    zs = dict(sess.zero_shot["metrics"]); zs["n_windows"] = int(len(sess.zero_shot["didx"]))
+    H = int(fs["horizon"])
+    issue = sess.datasets["test"].decode_dates(didx)
+    rows = []
+    for h in range(H):
+        rows.append(pd.DataFrame({"issue_date": issue, "lead": h + 1,
+                                  "target_date": issue + pd.Timedelta(days=h),
+                                  "obs": obs[:, h], "pred": pred[:, h], "pred_zero_shot": sess.zero_shot["pred"][:, h]}))
+    sess.predictions = pd.concat(rows, ignore_index=True)
+    sess.predictions.to_csv(rd / "predictions_test.csv", index=False)
+    sess.results = {"finetuned": ft, "zero_shot": zs}
+    save_json({"basin_id": sess.basin_id, "test": sess.results, "history": sess.hist,
+               "pretrained_run_dir": rel_to(sess.pre_run_dir, sess.settings.runs_root),
+               "n_pretrain_basins": sess.n_pretrain_basins, "pretrain_seed": sess.pre_payload.get("seed"),
+               "seed": sess.cfg.seed, "freeze_shared": sess.cfg.freeze_shared, "smoke": sess.cfg.smoke,
+               "uba_dir": str(sess.settings.uba_dir), "run_dir": sess.run_rel, "run_id": sess.run_id},
+              rd / "results_uba_test.json")
+    save_json({**process_peak(), **gpu_memory()}, rd / "resources.json")
+    write_status(rd, "finished", stage="evaluate")
+    t = pd.concat({"fine-tuned": metrics_table(ft, H), "zero-shot": metrics_table(zs, H)}, axis=1)
+    log.info("UBA test NSE lead1: fine-tuned %.3f | zero-shot %.3f", ft["stream_nse_lead1"], zs["stream_nse_lead1"])
+    return t
+
+
+def run_finetune(cfg: C.FinetuneConfig, settings: Settings | None = None, pretrained_run="latest",
+                 n_basins=None, pretrain_seed=None, reporter_factory=None) -> FinetuneSession:
+    sess = start_finetune(cfg, settings, pretrained_run, n_basins, pretrain_seed)
+    load_uba(sess)
+    sess.report.print_summary()
+    prepare_finetune(sess)
+    zero_shot(sess)
+    reporter = reporter_factory(sess) if reporter_factory else None
+    if reporter is not None:
+        with reporter:
+            train_finetune(sess, reporter)
+    else:
+        train_finetune(sess)
+    evaluate_finetune(sess)
+    return sess
