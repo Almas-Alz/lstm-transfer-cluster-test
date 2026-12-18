@@ -24,7 +24,7 @@ def fmt_bytes(n: float | None) -> str:
 
 
 class PeakMemory:
-    """Context manager sampling the RSS of this process + all its children (worker pools,
+    """Context manager sampling the memory (PSS) of this process + all its children (worker pools,
     DataLoader workers) in a background thread. ``peak_total`` is the max of the sum."""
 
     def __init__(self, interval: float = 0.25):
@@ -36,14 +36,22 @@ class PeakMemory:
         self._stop = threading.Event()
         self._thread = None
 
+    @staticmethod
+    def _mem(p) -> int:
+        """PSS (shared pages split between processes, so forked workers are not double counted); RSS fallback."""
+        try:
+            return p.memory_full_info().pss
+        except (AttributeError, psutil.AccessDenied):
+            return p.memory_info().rss
+
     def _sample(self):
         proc = psutil.Process()
         try:
-            main = proc.memory_info().rss
+            main = self._mem(proc)
             total = main
             for ch in proc.children(recursive=True):
                 try:
-                    total += ch.memory_info().rss
+                    total += self._mem(ch)
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
         except psutil.Error:
@@ -141,3 +149,11 @@ def auto_num_workers(requested, batch_bytes: int, prefetch_factor: int = 2, max_
             log.warning("/dev/shm is %s: reducing DataLoader workers %d -> %d", fmt_bytes(shm), n, max(0, fits))
             n = max(0, fits)
     return n
+
+
+def process_peak() -> dict:
+    """Lifetime peak RSS of this process and of its largest finished child (Linux ru_maxrss, KB)."""
+    import resource
+    return {"peak_rss_main_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+            "peak_rss_largest_child_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024,
+            "rss_now_bytes": psutil.Process().memory_info().rss}

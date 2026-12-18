@@ -1,0 +1,318 @@
+"""Pretraining / fine-tuning steps shared by the notebooks (cell by cell) and the CLI (all at once).
+
+Pretraining:  start_pretrain -> load_pretrain_data -> prepare_pretrain -> train_pretrain -> evaluate_pretrain
+Fine-tuning:  start_finetune -> load_uba -> prepare_finetune -> zero_shot / train_finetune -> evaluate_finetune
+(``run_pretrain`` / ``run_finetune`` chain them).
+"""
+from __future__ import annotations
+
+import logging
+import pickle
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+
+from . import constants as C
+from . import data as D
+from . import prepare as P
+from .dataset import StreamflowDataset, batch_bytes
+from .losses import NSEStarLoss
+from .model import LSTMStreamflow, count_params
+from .resources import auto_num_workers, fmt_bytes, gpu_memory, process_peak
+from .runs import (CHECKPOINT, find_resumable, load_json, pretrain_parent, read_status, rel_to,
+                   resolve_run, save_json, setup_logging, timestamp, write_status)
+from .scaling import compute_basin_std, fit_scalers_large
+from .settings import Settings, load_settings
+from .training import evaluate_per_basin, fit, make_inverse, predict, resolve_device, set_all_seeds
+
+log = logging.getLogger("lstm_transfer_cluster_test.pipeline")
+
+REFERENCE_ARTIFACTS = ["model_state.pt", "scalers.pkl", "config.json", "feature_static_config.json",
+                       "basin_std.json", "basin_payload.json"]
+_RESUME_KEYS = ["n_basins", "seed", "sample_seed", "seq_len", "horizon", "hidden", "num_layers", "dropout",
+                "batch", "lr", "features", "static", "target", "regions", "smoke", "max_steps_per_epoch"]
+
+
+def reserve_holdout(eligible, regions, frac, mn, mx, seed):
+    """Reference Cell 6 (with frac=0 everything goes to pretraining)."""
+    rng = np.random.default_rng(seed); pre, hold = [], []
+    for r in regions:
+        rb = sorted([b for b in eligible if b.startswith(r + "_")])
+        if not rb:
+            continue
+        n = int(np.round(frac * len(rb))); n = min(max(mn, n), mx) if frac > 0 else 0
+        n = max(0, min(n, len(rb) - 1))
+        sh = rb.copy(); rng.shuffle(sh)
+        hold += sorted(sh[:n]); pre += sorted(sh[n:])
+    return sorted(pre), sorted(hold)
+
+
+# =========================================================================== pretraining
+@dataclass
+class PretrainSession:
+    cfg: C.PretrainConfig
+    settings: Settings
+    prepared_dir: Path
+    run_dir: Path
+    device: torch.device
+    resumed: bool
+    pretrain_basins: list
+    basin_payload: dict
+    run_id: str = ""
+    frames: dict = field(default_factory=dict)
+    static_df: pd.DataFrame | None = None
+    scalers: tuple | None = None
+    basin_std: dict | None = None
+    datasets: dict = field(default_factory=dict)
+    model: torch.nn.Module | None = None
+    hist: dict | None = None
+    results: dict | None = None
+    per_basin: pd.DataFrame | None = None
+    num_workers: int = 0
+
+    @property
+    def run_rel(self) -> str:
+        return rel_to(self.run_dir, self.settings.runs_root)
+
+
+def _resolve_runtime(cfg, settings):
+    if cfg.amp is None:
+        cfg.amp = settings.amp
+    if cfg.num_workers is None:
+        cfg.num_workers = settings.num_workers
+
+
+def start_pretrain(cfg: C.PretrainConfig, settings: Settings | None = None, resume=False) -> PretrainSession:
+    """Pick the basins (nested sample N), create or re-open the run dir, set up logging and seeds.
+    ``resume``: False = new run; True = newest unfinished run with the same N/seed/seq/hidden;
+    a path (absolute or relative to RUNS_ROOT) = that run."""
+    settings = settings or load_settings()
+    _resolve_runtime(cfg, settings)
+    prepared_dir = P.default_prepared_dir(settings.prepared_root)
+    if not (prepared_dir / P.DYNAMIC_FILE).exists():
+        raise FileNotFoundError(f"No prepared data in {prepared_dir}. Run notebooks/01_prepare_data.ipynb "
+                                f"or scripts/prepare.py first (or sync it to this machine).")
+    eligible = P.load_sample(prepared_dir, cfg.n_basins, cfg.sample_seed)
+    pretrain_basins, holdout = reserve_holdout(eligible, cfg.regions, cfg.holdout_frac, cfg.holdout_min,
+                                               cfg.holdout_max, cfg.holdout_seed)
+    payload = {
+        "exp": cfg.exp_name, "variant": cfg.variant, "seed": cfg.seed,
+        "pretrain_regions": cfg.regions, "region_splits": C.json_splits(cfg.region_splits),
+        "pretrain_basins": pretrain_basins, "finetune_holdout_basins": holdout,
+        "n_basins": cfg.n_basins, "sample_seed": cfg.sample_seed,
+        "prepared_dir": prepared_dir.name, "filter_seq_len": C.FILTER_SEQ_LEN, "filter_horizon": C.FILTER_HORIZON,
+    }
+    parent = pretrain_parent(settings.runs_root, cfg.smoke, cfg.exp_name, cfg.variant, cfg.n_basins, cfg.seed)
+    prefix = f"seq{cfg.seq_len}_hid{cfg.hidden}_"
+    resumed = False
+    if resume is True:
+        run_dir = find_resumable(parent, prefix)
+        if run_dir is None:
+            raise FileNotFoundError(f"RESUME=True, but there is no unfinished run with a checkpoint in {parent}. "
+                                    "Set RESUME=False to start a new run, or give the run path.")
+        resumed = True
+    elif resume:
+        run_dir = resolve_run(resume, settings.runs_root)
+        if not (run_dir / CHECKPOINT).exists():
+            raise FileNotFoundError(f"no {CHECKPOINT} in {run_dir}")
+        resumed = True
+    else:
+        run_dir = parent / f"{prefix}{timestamp()}"
+        run_dir.mkdir(parents=True, exist_ok=False)
+
+    if resumed:
+        saved = load_json(run_dir / "run_config.json")
+        mine = cfg.to_dict()
+        diff = {k: (saved.get(k), mine.get(k)) for k in _RESUME_KEYS if saved.get(k) != mine.get(k)}
+        if diff:
+            raise ValueError(f"cannot resume {run_dir}: config differs {diff}")
+    setup_logging(run_dir)
+    run_info = load_json(run_dir / "run_info.json") if (run_dir / "run_info.json").exists() else {}
+    run_id = run_info.get("run_id") or f"{settings.telemetry.get('project', 'lstm')}-pre-n{cfg.n_basins}-s{cfg.seed}-{run_dir.name.split('_', 2)[-1]}"
+    save_json({"run_id": run_id, "run_dir": str(run_dir), "stage": "pretrain"}, run_dir / "run_info.json")
+    save_json(cfg.to_dict(), run_dir / "run_config.json")
+    save_json(payload, run_dir / "basin_payload.json")
+    write_status(run_dir, "running", stage="start", resumed=resumed)
+    device = resolve_device(settings.device)
+    set_all_seeds(cfg.seed)
+
+    log.info("RUN: %s%s", run_dir, "  (RESUME)" if resumed else "")
+    log.info("pretrain basins %d | holdout %d | N=%d sample_seed=%d | %s", len(pretrain_basins), len(holdout),
+             cfg.n_basins, cfg.sample_seed, P.region_counts(pretrain_basins))
+    if cfg.smoke:
+        log.info("SMOKE_TEST: N=%d, %d epochs, MAX_STEPS_PER_EPOCH=%s, batch %d - only checks the pipeline",
+                 cfg.n_basins, cfg.epochs, cfg.max_steps_per_epoch, cfg.batch)
+    return PretrainSession(cfg=cfg, settings=settings, prepared_dir=prepared_dir, run_dir=run_dir, device=device,
+                           resumed=resumed, pretrain_basins=pretrain_basins, basin_payload=payload, run_id=run_id)
+
+
+def load_pretrain_data(sess: PretrainSession) -> pd.DataFrame:
+    """Read the sampled basins from Parquet (filtered by basin_id) and split them per region."""
+    cfg = sess.cfg
+    df = D.read_dynamic(sess.prepared_dir, sess.pretrain_basins)
+    sess.static_df = D.read_static(sess.prepared_dir, sess.pretrain_basins, cfg.static)
+    log.info("loaded basins=%d rows=%d (rows inside the split periods)", df["basin_id"].nunique(), len(df))
+    sess.frames = D.split_frames(df, cfg.region_splits)
+    del df
+    f = sess.frames
+    log.info("rows train=%d val=%d test=%d", len(f["train"]), len(f["val"]), len(f["test"]))
+    return D.split_summary(f)
+
+
+def prepare_pretrain(sess: PretrainSession):
+    """Scalers + basin_std on the train split (re-loaded on resume), datasets, reference artifacts."""
+    cfg, rd = sess.cfg, sess.run_dir
+    if sess.resumed and (rd / "scalers.pkl").exists():
+        with open(rd / "scalers.pkl", "rb") as f:
+            sess.scalers = pickle.load(f)
+        sess.basin_std = load_json(rd / "basin_std.json")["basin_std"]
+        log.info("scalers and basin_std re-loaded from the run dir")
+    else:
+        sess.scalers = fit_scalers_large(sess.frames["train"], sess.static_df, cfg.features, cfg.static, cfg.target,
+                                         cfg.x_scaler, cfg.static_scaler, cfg.y_scaler, cfg.y_transform)
+        sess.basin_std, _ = compute_basin_std(sess.frames["train"], cfg.target, eps=cfg.nse_eps, y_tr=cfg.y_transform)
+        with open(rd / "scalers.pkl", "wb") as f:
+            pickle.dump(sess.scalers, f)
+        save_json({"eps": cfg.nse_eps, "basin_std": sess.basin_std}, rd / "basin_std.json")
+        save_json(D.data_ranges(sess.frames["train"], sess.static_df, cfg.features, cfg.target, cfg.static),
+                  rd / "data_ranges.json")
+    save_json({**cfg.reference_cfg(), "n_basins": cfg.n_basins, "sample_seed": cfg.sample_seed,
+               "smoke": cfg.smoke, "max_steps_per_epoch": cfg.max_steps_per_epoch, "amp": cfg.amp},
+              rd / "config.json")
+    save_json({"features": cfg.features, "static": cfg.static, "target": cfg.target,
+               "seq_len": cfg.seq_len, "horizon": cfg.horizon, "y_transform": cfg.y_transform,
+               "input_size": len(cfg.features) + len(cfg.static)}, rd / "feature_static_config.json")
+    sX, sS, sY = sess.scalers
+    for nm in ("train", "val"):
+        sess.datasets[nm] = StreamflowDataset(sess.frames[nm], cfg.features, cfg.target, cfg.static, cfg.seq_len,
+                                              cfg.horizon, sX, sS, sY, cfg.y_transform, static_df=sess.static_df)
+    tr = sess.datasets["train"]
+    sess.num_workers = auto_num_workers(cfg.num_workers, batch_bytes(tr, cfg.batch))
+    log.info("datasets: train %d windows, val %d windows, input_size %d, %s in memory | DataLoader workers %d",
+             len(tr), len(sess.datasets["val"]), tr.input_size, fmt_bytes(tr.nbytes + sess.datasets["val"].nbytes),
+             sess.num_workers)
+
+
+def build_model(cfg_like, device) -> LSTMStreamflow:
+    return LSTMStreamflow(len(cfg_like.features) + len(cfg_like.static), cfg_like.hidden, cfg_like.num_layers,
+                          cfg_like.horizon, cfg_like.dropout).to(device)
+
+
+def train_pretrain(sess: PretrainSession, reporter=None) -> dict:
+    cfg, rd = sess.cfg, sess.run_dir
+    set_all_seeds(cfg.seed)                       # model init exactly like the reference (seed -> init)
+    model = build_model(cfg, sess.device)
+    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    loss = NSEStarLoss(sess.datasets["train"].basin_ids, sess.basin_std, cfg.nse_eps)
+    if sess.device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    write_status(rd, "running", stage="train")
+    hist = fit(model, opt, sess.datasets["train"], sess.datasets["val"], loss,
+               epochs=cfg.epochs, patience=cfg.patience, batch=cfg.batch, seed=cfg.seed, device=sess.device,
+               run_dir=rd, resume=sess.resumed, max_steps_per_epoch=cfg.max_steps_per_epoch,
+               max_val_steps=cfg.max_val_steps, amp=cfg.amp, num_workers=sess.num_workers,
+               reporter=reporter, y_inverse=make_inverse(sess.scalers[2], cfg.y_transform),
+               extra_ckpt={"run_id": sess.run_id})
+    torch.save(model.state_dict(), rd / "model_state.pt")
+    sess.model, sess.hist = model, hist
+    save_json({**process_peak(), **gpu_memory()}, rd / "resources_train.json")
+    write_status(rd, "trained", stage="train", best_epoch=hist["best_epoch"], best_val=hist["best_val"])
+    log.info("saved model + scalers + configs -> %s", rd)
+    return hist
+
+
+def evaluate_pretrain(sess: PretrainSession, batch: int = 4096) -> dict:
+    """Test years of every pretraining basin -> results_pretrain_basins_testyears.json (reference format),
+    test_metrics_per_basin.csv, summary.json."""
+    cfg, rd = sess.cfg, sess.run_dir
+    if sess.model is None:
+        sess.model = build_model(cfg, sess.device)
+        sess.model.load_state_dict(torch.load(rd / "model_state.pt", map_location=sess.device))
+    if sess.hist is None:
+        sess.hist = _hist_from_files(rd)
+    sX, sS, sY = sess.scalers
+    test = sess.frames["test"]
+    ds = StreamflowDataset(test, cfg.features, cfg.target, cfg.static, cfg.seq_len, cfg.horizon, sX, sS, sY,
+                           cfg.y_transform, static_df=sess.static_df, allow_empty=True)
+    pred, obs, bidx, _ = predict(sess.model, ds, sess.device, batch=batch, num_workers=0, sY=sY,
+                                 y_transform=cfg.y_transform, amp=cfg.amp, desc="eval test")
+    results = evaluate_per_basin(ds, pred, obs, bidx, expected_basins=sess.pretrain_basins,
+                                 basins_with_rows=set(test["basin_id"].astype(str).unique()))
+    results = {b: results[b] for b in sess.pretrain_basins}
+    save_json({"history": sess.hist, "test_results": results, "counts": {"n_basins": len(sess.pretrain_basins)}},
+              rd / "results_pretrain_basins_testyears.json")
+    rows = [{"basin_id": b, "region": b.split("_")[0], **r} for b, r in results.items()]
+    per = pd.DataFrame(rows)
+    per.to_csv(rd / "test_metrics_per_basin.csv", index=False)
+    sess.per_basin, sess.results = per, results
+    summary = summarize_pretrain(per, cfg.horizon)
+    summary.update({"n_basins": cfg.n_basins, "seed": cfg.seed, "sample_seed": cfg.sample_seed,
+                    "smoke": cfg.smoke, "best_epoch": sess.hist.get("best_epoch"), "best_val": sess.hist.get("best_val"),
+                    "epochs_run": sess.hist.get("epochs_run", len(sess.hist.get("train", []))),
+                    "run_dir": sess.run_rel, "run_id": sess.run_id})
+    save_json(summary, rd / "summary.json")
+    save_json({**process_peak(), **gpu_memory()}, rd / "resources.json")
+    write_status(rd, "finished", stage="evaluate")
+    ok = per[per["status"] == "ok"]
+    log.info("test: %d/%d basins ok | mean NSE lead1 %.3f | median NSE lead1 %.3f", len(ok), len(per),
+             summary["nse_mean_per_lead"][0], summary["nse_median_per_lead"][0])
+    return summary
+
+
+def summarize_pretrain(per: pd.DataFrame, horizon: int) -> dict:
+    ok = per[per["status"] == "ok"]
+    leads = range(1, horizon + 1)
+    out = {"n_ok": int(len(ok)), "n_total": int(len(per))}
+    for m in ["nse", "kge", "lognse", "fhv", "flv"]:
+        cols = [f"stream_{m}_lead{h}" for h in leads]
+        if len(ok):
+            out[f"{m}_mean_per_lead"] = [float(ok[c].mean()) for c in cols]
+            out[f"{m}_median_per_lead"] = [float(ok[c].median()) for c in cols]
+    if len(ok):
+        g = ok.groupby("region")["stream_nse_lead1"]
+        out["nse_mean_by_region_lead1"] = g.mean().round(4).to_dict()
+        out["nse_median_by_region_lead1"] = g.median().round(4).to_dict()
+        out["n_by_region"] = ok.groupby("region").size().to_dict()
+    return out
+
+
+def pretrain_tables(per: pd.DataFrame, horizon: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(mean/median NSE per lead, mean NSE lead 1 by region) - the reference printout as tables."""
+    ok = per[per["status"] == "ok"]
+    leads = pd.DataFrame({
+        "NSE mean": [ok[f"stream_nse_lead{h}"].mean() for h in range(1, horizon + 1)],
+        "NSE median": [ok[f"stream_nse_lead{h}"].median() for h in range(1, horizon + 1)],
+        "KGE median": [ok[f"stream_kge_lead{h}"].median() for h in range(1, horizon + 1)],
+    }, index=pd.Index(range(1, horizon + 1), name="lead")).round(3)
+    reg = ok.groupby("region")["stream_nse_lead1"].agg(["count", "mean", "median"]).round(3)
+    reg.index = [C.REGION_DISPLAY.get(r, r) for r in reg.index]
+    return leads, reg
+
+
+def _hist_from_files(rd) -> dict:
+    rows = load_json(Path(rd) / "history.json") if (Path(rd) / "history.json").exists() else []
+    ck = Path(rd) / CHECKPOINT
+    best_epoch, best_val = -1, float("nan")
+    if ck.exists():
+        c = torch.load(ck, map_location="cpu", weights_only=False)
+        best_epoch, best_val = c.get("best_epoch", -1), float(c.get("best_val", float("nan")))
+    return {"train": [r["train_loss"] for r in rows], "val": [r["val_loss"] for r in rows],
+            "val_nse_median": [r.get("val_nse_median") for r in rows], "best_epoch": best_epoch,
+            "best_val": best_val, "epochs_run": len(rows)}
+
+
+def run_pretrain(cfg: C.PretrainConfig, settings: Settings | None = None, resume=False, reporter_factory=None):
+    sess = start_pretrain(cfg, settings, resume)
+    load_pretrain_data(sess)
+    prepare_pretrain(sess)
+    reporter = reporter_factory(sess) if reporter_factory else None
+    if reporter is not None:
+        with reporter:
+            train_pretrain(sess, reporter)
+    else:
+        train_pretrain(sess)
+    evaluate_pretrain(sess)
+    return sess
