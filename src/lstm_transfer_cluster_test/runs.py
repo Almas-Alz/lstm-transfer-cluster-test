@@ -59,6 +59,21 @@ def timestamp() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
+def new_run_dir(parent, prefix: str) -> Path:
+    """Create ``parent/<prefix><timestamp>``; runs started in the same second (job arrays) get _2, _3..."""
+    parent = Path(parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    base = f"{prefix}{timestamp()}"
+    for k in range(1, 1000):
+        d = parent / (base if k == 1 else f"{base}_{k}")
+        try:
+            d.mkdir()
+            return d
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"cannot create a run dir in {parent}")
+
+
 # --------------------------------------------------------------------------- logging
 class _StdoutHandler(logging.StreamHandler):
     """Writes to the *current* sys.stdout (Jupyter replaces it per cell)."""

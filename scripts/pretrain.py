@@ -5,6 +5,7 @@
     uv run python scripts/pretrain.py --n 300 --seed 42       # full run (reference hyperparameters)
     uv run python scripts/pretrain.py --n 300 --resume        # continue the newest unfinished N=300 run
     uv run python scripts/pretrain.py --resume runs/pretrain/.../seq30_hid64_20261218_120000
+    uv run python scripts/pretrain.py --n 300 --resume auto   # batch jobs: continue or start
 """
 import argparse
 
@@ -25,7 +26,8 @@ def main():
     ap.add_argument("--amp", choices=["none", "bf16"], help="default: compute.amp from settings")
     ap.add_argument("--num-workers", help="DataLoader workers (int or auto)")
     ap.add_argument("--resume", nargs="?", const=True, default=False,
-                    help="continue the newest unfinished run (or the given run dir)")
+                    help="continue the newest unfinished run, or the given run dir; "
+                         "'--resume auto': continue if there is one, else start a new run")
     ap.add_argument("--no-eval", action="store_true", help="skip the test-years evaluation")
     ap.add_argument("--telemetry", help="override telemetry backends, e.g. file,prometheus_pushgateway or none")
     args = ap.parse_args()

@@ -32,8 +32,12 @@ Colab basin list was built, and with it N=300/seed 42 reproduces the Colab log e
   scaling, model, losses, metrics, training, runs, pipelines, compare, plotting, resources).
 - `src/lab_telemetry/` — lab-wide telemetry, stdlib only, must NOT import from this project.
 - `notebooks/01..04_*.ipynb` — main interface (config cell tagged `parameters`, `SMOKE_TEST=True` by default).
-- `scripts/` — thin CLI wrappers (`prepare.py`, `pretrain.py`, `finetune.py`), `sync_to_cluster.sh`, `smoke_all.sh`.
-- `monitoring/` — Grafana dashboard + docker-compose demo. `tests/` — pytest.
+- `scripts/` — thin CLI wrappers (`prepare.py`, `pretrain.py`, `finetune.py`), `sync_to_cluster.sh`, `smoke_all.sh`,
+  `slurm_pretrain.sbatch` (example).
+- `monitoring/` — Grafana dashboard + docker-compose demo (Docker is NOT available in this WSL: do not install it).
+  The dashboard may only use metrics listed in `lab_telemetry.exposition.METRICS` (a test checks this).
+- `tests/` — pytest; `tests/fixtures/reference_impl.py` = verbatim copies of reference functions (do not edit),
+  `tests/fixtures/synthetic.py` = synthetic data generator (tests only).
 
 ## Commands
 ```bash

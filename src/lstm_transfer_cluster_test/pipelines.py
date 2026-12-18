@@ -23,7 +23,7 @@ from .losses import NSEStarLoss
 from .model import LSTMStreamflow, count_params
 from .resources import auto_num_workers, fmt_bytes, gpu_memory, process_peak
 from .runs import (CHECKPOINT, find_resumable, load_json, pretrain_parent, read_status, rel_to,
-                   resolve_run, save_json, setup_logging, timestamp, write_status)
+                   new_run_dir, resolve_run, save_json, setup_logging, write_status)
 from .scaling import compute_basin_std, fit_scalers_large
 from .settings import Settings, load_settings
 from .training import evaluate_per_basin, fit, make_inverse, predict, resolve_device, set_all_seeds
@@ -88,6 +88,7 @@ def _resolve_runtime(cfg, settings):
 def start_pretrain(cfg: C.PretrainConfig, settings: Settings | None = None, resume=False) -> PretrainSession:
     """Pick the basins (nested sample N), create or re-open the run dir, set up logging and seeds.
     ``resume``: False = new run; True = newest unfinished run with the same N/seed/seq/hidden;
+    "auto" = like True if there is such a run, otherwise a new run (batch jobs);
     a path (absolute or relative to RUNS_ROOT) = that run."""
     settings = settings or load_settings()
     _resolve_runtime(cfg, settings)
@@ -108,6 +109,8 @@ def start_pretrain(cfg: C.PretrainConfig, settings: Settings | None = None, resu
     parent = pretrain_parent(settings.runs_root, cfg.smoke, cfg.exp_name, cfg.variant, cfg.n_basins, cfg.seed)
     prefix = f"seq{cfg.seq_len}_hid{cfg.hidden}_"
     resumed = False
+    if resume == "auto":                       # resume if there is something to resume, else a new run
+        resume = True if find_resumable(parent, prefix) is not None else False
     if resume is True:
         run_dir = find_resumable(parent, prefix)
         if run_dir is None:
@@ -120,8 +123,7 @@ def start_pretrain(cfg: C.PretrainConfig, settings: Settings | None = None, resu
             raise FileNotFoundError(f"no {CHECKPOINT} in {run_dir}")
         resumed = True
     else:
-        run_dir = parent / f"{prefix}{timestamp()}"
-        run_dir.mkdir(parents=True, exist_ok=False)
+        run_dir = new_run_dir(parent, prefix)
 
     if resumed:
         saved = load_json(run_dir / "run_config.json")
@@ -418,8 +420,7 @@ def start_finetune(cfg: C.FinetuneConfig, settings: Settings | None = None, pret
     elif resume:
         run_dir = resolve_run(resume, settings.runs_root)
     else:
-        run_dir = parent / f"{prefix}{timestamp()}"
-        run_dir.mkdir(parents=True, exist_ok=False)
+        run_dir = new_run_dir(parent, prefix)
     setup_logging(run_dir)
     info = load_json(run_dir / "run_info.json") if (run_dir / "run_info.json").exists() else {}
     run_id = info.get("run_id") or f"{settings.telemetry.get('project', 'lstm')}-ft-n{n_pre}-s{cfg.seed}-{run_dir.name.split('_', 2)[-1]}"
