@@ -304,7 +304,23 @@ def _hist_from_files(rd) -> dict:
             "best_val": best_val, "epochs_run": len(rows)}
 
 
-def run_pretrain(cfg: C.PretrainConfig, settings: Settings | None = None, resume=False, reporter_factory=None):
+def make_reporter(sess, backends=None):
+    """Lab telemetry reporter for a pretrain or fine-tuning session (domain/project/backends from
+    settings ``telemetry:`` + LAB_TELEMETRY_* env). The run_id comes from run_info.json, so a resumed
+    run continues the same series on the dashboard. Use as ``with make_reporter(sess) as rep: train_...(sess, rep)``."""
+    from lab_telemetry import TrainingReporter, load_config
+    tcfg = load_config(dict(sess.settings.telemetry))
+    if isinstance(sess, PretrainSession):
+        stage, n, smoke = "pretrain", sess.cfg.n_basins, sess.cfg.smoke
+    else:
+        stage, n, smoke = "finetune", sess.n_pretrain_basins, sess.cfg.smoke
+    return TrainingReporter(project=tcfg.get("project", "lstm-transfer"), domain=tcfg.get("domain", "hydrology"),
+                            model_name="LSTMStreamflow", run_id=sess.run_id, total_epochs=sess.cfg.epochs,
+                            primary_metric="nse", run_dir=sess.run_dir, config=tcfg, backends=backends,
+                            extra_labels={"stage": stage, "n_basins": n, "smoke": str(bool(smoke)).lower()})
+
+
+def run_pretrain(cfg: C.PretrainConfig, settings: Settings | None = None, resume=False, reporter_factory=make_reporter):
     sess = start_pretrain(cfg, settings, resume)
     load_pretrain_data(sess)
     prepare_pretrain(sess)
@@ -574,7 +590,7 @@ def evaluate_finetune(sess: FinetuneSession) -> pd.DataFrame:
 
 
 def run_finetune(cfg: C.FinetuneConfig, settings: Settings | None = None, pretrained_run="latest",
-                 n_basins=None, pretrain_seed=None, reporter_factory=None) -> FinetuneSession:
+                 n_basins=None, pretrain_seed=None, reporter_factory=make_reporter) -> FinetuneSession:
     sess = start_finetune(cfg, settings, pretrained_run, n_basins, pretrain_seed)
     load_uba(sess)
     sess.report.print_summary()

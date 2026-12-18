@@ -33,8 +33,13 @@ def main():
     ap.add_argument("--seed", type=int, help="fine-tuning seed (default 42)")
     ap.add_argument("--epochs", type=int)
     ap.add_argument("--freeze-shared", action="store_true", help="freeze lstm_shared (train stream branch + head)")
+    ap.add_argument("--telemetry", help="override telemetry backends, e.g. file,prometheus_pushgateway or none")
     args = ap.parse_args()
     settings = load_settings()
+    backends = args.telemetry.split(",") if args.telemetry else None
+
+    def reporter(sess):
+        return PL.make_reporter(sess, backends)
 
     def cfg():
         return C.FinetuneConfig.create(smoke=args.smoke, seed=args.seed, epochs=args.epochs,
@@ -46,9 +51,10 @@ def main():
                                                           cfg().seed, cfg().freeze_shared)]
         print(f"{len(runs)} finished pretrain runs, {len(todo)} without fine-tuning")
         for r in todo:
-            PL.run_finetune(cfg(), settings, pretrained_run=r)
+            PL.run_finetune(cfg(), settings, pretrained_run=r, reporter_factory=reporter)
         return
-    sess = PL.run_finetune(cfg(), settings, args.pretrained_run, args.n, args.pretrain_seed)
+    sess = PL.run_finetune(cfg(), settings, args.pretrained_run, args.n, args.pretrain_seed,
+                           reporter_factory=reporter)
     print(f"\nFT RUN DIR: {sess.run_dir}")
 
 

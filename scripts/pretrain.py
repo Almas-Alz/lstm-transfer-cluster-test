@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--resume", nargs="?", const=True, default=False,
                     help="continue the newest unfinished run (or the given run dir)")
     ap.add_argument("--no-eval", action="store_true", help="skip the test-years evaluation")
+    ap.add_argument("--telemetry", help="override telemetry backends, e.g. file,prometheus_pushgateway or none")
     args = ap.parse_args()
 
     nw = args.num_workers
@@ -39,7 +40,9 @@ def main():
     sess = PL.start_pretrain(cfg, settings, resume=args.resume)
     PL.load_pretrain_data(sess)
     PL.prepare_pretrain(sess)
-    PL.train_pretrain(sess)
+    backends = args.telemetry.split(",") if args.telemetry else None
+    with PL.make_reporter(sess, backends) as rep:  # exception / Ctrl-C -> status "failed"
+        PL.train_pretrain(sess, rep)
     if not args.no_eval:
         PL.evaluate_pretrain(sess)
     print(f"\nRUN DIR: {sess.run_dir}")

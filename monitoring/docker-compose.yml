@@ -1,0 +1,55 @@
+# Demo / reference stack for lab training telemetry:
+#   Pushgateway (receives pushes from training jobs) -> Prometheus (scrapes it) -> Grafana (dashboard)
+#   + cleanup (removes finished / lost runs from the Pushgateway).
+#
+#   cd monitoring && docker compose up -d
+#   Grafana http://localhost:3000 (admin / admin), Prometheus http://localhost:9090, Pushgateway http://localhost:9091
+#   emulated runs:  uv run python -m lab_telemetry.demo --gateway http://localhost:9091
+#   real run:       LAB_TELEMETRY_BACKENDS=file,prometheus_pushgateway uv run python scripts/pretrain.py --smoke
+services:
+  pushgateway:
+    image: prom/pushgateway:v1.11.1
+    ports: ["9091:9091"]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports: ["9090:9090"]
+    depends_on: [pushgateway]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_DEFAULT_THEME: light
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+  # Deletes finished/failed runs 6 h after the end and "running" runs without heartbeat for 24 h.
+  cleanup:
+    image: python:3.12-slim
+    working_dir: /src
+    environment:
+      PYTHONPATH: /src
+    volumes:
+      - ../src/lab_telemetry:/src/lab_telemetry:ro
+    command: python -m lab_telemetry.cleanup --gateway http://pushgateway:9091 --finished-ttl 6h --stale-ttl 24h --loop 300
+    depends_on: [pushgateway]
+    restart: unless-stopped
+
+volumes:
+  prometheus-data:
+  grafana-data:

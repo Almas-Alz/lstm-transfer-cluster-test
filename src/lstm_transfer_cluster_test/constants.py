@@ -112,8 +112,8 @@ class PretrainConfig:
     smoke: bool = False
     max_steps_per_epoch: int | None = None
     max_val_steps: int | None = None
-    amp: str = "none"
-    num_workers: str | int = "auto"
+    amp: str | None = None                 # None -> compute.amp from settings ("none" = like Colab)
+    num_workers: str | int | None = None   # None -> compute.num_workers from settings
 
     @classmethod
     def create(cls, smoke: bool = False, **overrides) -> "PretrainConfig":
@@ -152,8 +152,8 @@ class FinetuneConfig:
     smoke: bool = False
     max_steps_per_epoch: int | None = None
     max_val_steps: int | None = None
-    amp: str = "none"
-    num_workers: str | int = 0  # single basin: worker processes cost more than they save
+    amp: str | None = None                 # None -> compute.amp from settings
+    num_workers: str | int = 0             # single basin: worker processes cost more than they save
 
     @classmethod
     def create(cls, smoke: bool = False, **overrides) -> "FinetuneConfig":

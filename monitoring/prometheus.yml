@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # Training runs pushed by lab_telemetry. honor_labels keeps job/run_id/user/... from the pushes
+  # instead of overwriting them with the Pushgateway's own target labels.
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]
+
+  # Recommended on the cluster (not part of this demo):
+  # - job_name: dcgm            # NVIDIA DCGM exporter: GPU utilisation / memory / power per GPU
+  #   static_configs: [{targets: ["gpu-node-1:9400"]}]
+  # - job_name: jupyterhub      # JupyterHub /hub/metrics (active users, spawns)
+  #   metrics_path: /hub/metrics
+  #   authorization: {credentials: "<api token>"}
+  #   static_configs: [{targets: ["jupyterhub:8081"]}]
